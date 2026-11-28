@@ -158,9 +158,11 @@ pub trait Platform: Send + Sync {
     fn chmod(&self, path: &Path, mode: u32) -> Result<(), PlatformError>;
     /// Creates `path` if missing and sets its mode and owner; a link there is refused.
     fn secure_dir(&self, path: &Path, mode: u32, owner: &str) -> Result<(), PlatformError>;
-    /// The tree becomes the user's; the directory itself is `user:www-data 0750`, so nginx can
+    /// The tree becomes the user's; the directory itself is `user:nginx 0750`, so nginx can
     /// enter it and no other user can.
     fn secure_release(&self, dir: &Path, user: &str) -> Result<(), PlatformError>;
+    /// Sets the group of the directory itself to the one nginx runs as.
+    fn group_to_nginx(&self, dir: &Path) -> Result<(), PlatformError>;
     /// Creates the log file if missing as `root:adm 0640`, and tightens its rotated copies.
     fn ensure_log_file(&self, path: &Path) -> Result<(), PlatformError>;
     fn package_exists(&self, name: &str) -> Result<bool, PlatformError>;

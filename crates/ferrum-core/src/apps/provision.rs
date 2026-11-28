@@ -52,8 +52,12 @@ pub async fn provision(state: &State, platform: &dyn Platform, app: &App) -> any
 pub fn secure_layout(platform: &dyn Platform, slug: &str) -> anyhow::Result<()> {
     let dir = app_dir(slug);
     platform.secure_dir(&dir, 0o755, ROOT)?;
-    platform.secure_dir(&dir.join("releases"), 0o755, ROOT)?;
+    let releases = dir.join("releases");
+    platform.secure_dir(&releases, 0o755, ROOT)?;
     platform.secure_dir(&dir.join("shared"), 0o750, &user_name(slug))?;
+    for release in platform.list_dir(&releases)? {
+        platform.group_to_nginx(&releases.join(release))?;
+    }
     Ok(())
 }
 
@@ -500,6 +504,34 @@ mod tests {
                 .contains("EnvironmentFile=/var/lib/ferrum/apps/ledger/env\n")
         );
         assert_eq!(move_env_files(&state, &platform).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn securing_a_layout_regroups_its_existing_releases() {
+        let platform = FakePlatform::new();
+        for release in ["r1", "r2"] {
+            platform
+                .make_dirs(
+                    &Path::new("/var/lib/ferrum/apps/ledger/releases").join(release),
+                    0o750,
+                )
+                .unwrap();
+        }
+
+        secure_layout(&platform, "ledger").unwrap();
+
+        let regrouped: Vec<String> = platform
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("group_to_nginx "))
+            .collect();
+        assert_eq!(
+            regrouped,
+            [
+                "group_to_nginx /var/lib/ferrum/apps/ledger/releases/r1",
+                "group_to_nginx /var/lib/ferrum/apps/ledger/releases/r2"
+            ]
+        );
     }
 
     #[tokio::test]
