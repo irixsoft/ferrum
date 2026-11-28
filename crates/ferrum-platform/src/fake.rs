@@ -507,6 +507,10 @@ impl Platform for FakePlatform {
         Ok(())
     }
 
+    fn group_to_nginx(&self, dir: &Path) -> Result<(), PlatformError> {
+        self.record(format!("group_to_nginx {}", dir.to_string_lossy()))
+    }
+
     fn ensure_log_file(&self, path: &Path) -> Result<(), PlatformError> {
         let p = path.to_string_lossy().to_string();
         self.record(format!("ensure_log_file {p}"))?;

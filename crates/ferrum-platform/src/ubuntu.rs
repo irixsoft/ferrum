@@ -40,7 +40,7 @@ pub const RULES_V6: &str = "/etc/iptables/rules.v6";
 pub const NETFILTER_PERSISTENT_UNIT: &str = "netfilter-persistent";
 pub const UFW_BEFORE_RULES: &str = "/etc/ufw/before.rules";
 pub const UFW_BEFORE6_RULES: &str = "/etc/ufw/before6.rules";
-pub const NGINX_USER: &str = "www-data";
+pub const NGINX_USER: &str = "nginx";
 pub const NGINX_LOG_GROUP: &str = "adm";
 pub const PG_HOST: &str = "127.0.0.1";
 pub const ROOT_AUTHORIZED_KEYS: &str = "/root/.ssh/authorized_keys";
@@ -166,6 +166,15 @@ pub fn scope_argv(spec: &RunSpec) -> Vec<String> {
         SH.into(),
         "-c".into(),
         spec.command.clone(),
+    ]
+}
+
+pub fn nginx_group_argv(dir: &Path) -> Vec<String> {
+    vec![
+        "chown".into(),
+        "-h".into(),
+        format!(":{NGINX_USER}"),
+        dir.to_string_lossy().into_owned(),
     ]
 }
 
@@ -661,10 +670,15 @@ impl Platform for Ubuntu {
 
     fn secure_release(&self, dir: &Path, user: &str) -> Result<(), PlatformError> {
         self.chown_tree(dir, user)?;
-        let group = format!(":{NGINX_USER}");
-        exec::run(&["chown", &group, &dir.to_string_lossy()])?;
+        self.group_to_nginx(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
         Ok(())
+    }
+
+    fn group_to_nginx(&self, dir: &Path) -> Result<(), PlatformError> {
+        let argv = nginx_group_argv(dir);
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        exec::run(&argv).map(|_| ())
     }
 
     fn ensure_log_file(&self, path: &Path) -> Result<(), PlatformError> {
@@ -1569,6 +1583,19 @@ mod tests {
             io_weight: 50,
             timeout: std::time::Duration::from_secs(60),
         }
+    }
+
+    #[test]
+    fn a_release_is_grouped_to_the_user_nginx_runs_as() {
+        assert_eq!(
+            nginx_group_argv(Path::new("/var/lib/ferrum/apps/ledger/releases/r1")),
+            [
+                "chown",
+                "-h",
+                ":nginx",
+                "/var/lib/ferrum/apps/ledger/releases/r1"
+            ]
+        );
     }
 
     #[test]
