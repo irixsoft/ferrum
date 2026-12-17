@@ -7,7 +7,7 @@ use crate::apps::provision::{self, app_dir, user_name, write_env};
 use crate::apps::{self, App, env, packages};
 use crate::events::{self, Kind};
 use crate::github::commits;
-use crate::manifest::{self, Manifest, TOML_NAME};
+use crate::manifest::{self, FileRecord, Manifest, TOML_NAME};
 use crate::runtime::toolchain;
 use crate::runtime::{Phase, RuntimeKind};
 use crate::{postgres, runtime as rt};
@@ -33,6 +33,7 @@ pub struct Job {
     refused: bool,
     previous: Option<Release>,
     before_manifest: Option<App>,
+    follows: bool,
 }
 
 impl Job {
@@ -43,6 +44,7 @@ impl Job {
             .collect();
         Self {
             ctx,
+            follows: app.follow_repo_file,
             app,
             deploy,
             release_dir: None,
@@ -169,11 +171,11 @@ impl Job {
         self.tail(target).await
     }
 
-    /// The tag's own description of the app, applied when the app follows its file. A file
-    /// that names a process a domain or path still needs refuses the deploy before anything
-    /// is touched.
+    /// The tag's own description of the app, applied when the app followed its file as the
+    /// deploy started. A file that names a process a domain or path still needs refuses the
+    /// deploy before anything is touched.
     async fn manifest_step(&mut self, release_dir: &Path) -> anyhow::Result<()> {
-        if !self.app.follow_repo_file {
+        if !self.follows {
             return Ok(());
         }
         let work = work_dir(release_dir, &self.app.root);
@@ -183,6 +185,11 @@ impl Job {
             Ok(None) => {
                 self.say("No ferrum.toml in this tag; the configuration stays as it is")
                     .await?;
+                let empty = FileRecord::default();
+                apps::set_file_record(&self.ctx.state, &self.app.id, &empty).await?;
+                let mut recorded = self.app.clone();
+                recorded.file_record = Some(empty);
+                self.before_manifest = Some(std::mem::replace(&mut self.app, recorded));
                 return Ok(());
             }
             Err(e) => return self.refuse(format!("{e:#}")).await,
@@ -207,6 +214,12 @@ impl Job {
                 }
             };
         self.say(&describe_manifest(&manifest, &applied)).await?;
+        if let Some(line) = runtime_line(
+            (self.app.toolchain, &self.app.runtime_version),
+            (applied.toolchain, &applied.runtime_version),
+        ) {
+            self.say(&line).await?;
+        }
         self.before_manifest = Some(std::mem::replace(&mut self.app, applied));
         write_env(&self.ctx.state, self.ctx.platform.as_ref(), &self.app).await?;
         Ok(())
@@ -264,7 +277,8 @@ impl Job {
             return Ok(None);
         }
         Ok(Some(format!(
-            "{TOML_NAME} asks for {kind} {version}, which is not installed; install it on the Runtimes page."
+            "{TOML_NAME} asks for {} {version}, which is not installed. Install it from System → Runtimes, then deploy again.",
+            runtime_name(kind)
         )))
     }
 
@@ -419,6 +433,7 @@ impl Job {
                         .collect(),
                 ),
                 routes: Some(before.routes.iter().map(apps::NewRoute::from).collect()),
+                file_record: Some(before.file_record.clone()),
                 ..apps::AppChanges::default()
             },
         )
@@ -1075,6 +1090,31 @@ fn describe_manifest(manifest: &Manifest, applied: &App) -> String {
     )
 }
 
+fn runtime_name(kind: RuntimeKind) -> &'static str {
+    match kind {
+        RuntimeKind::Node => "Node",
+        RuntimeKind::Bun => "Bun",
+        RuntimeKind::Dotnet => ".NET",
+    }
+}
+
+/// `None` when the file left the runtime as it was.
+fn runtime_line(before: (RuntimeKind, &str), after: (RuntimeKind, &str)) -> Option<String> {
+    if before == after {
+        return None;
+    }
+    let new = if before.0 == after.0 {
+        after.1.to_string()
+    } else {
+        format!("{} {}", runtime_name(after.0), after.1)
+    };
+    Some(format!(
+        "Runtime: {} {} → {new}, from {TOML_NAME}",
+        runtime_name(before.0),
+        before.1
+    ))
+}
+
 /// A sentence for an exit that is not success, or `None` for status 0.
 pub fn exit_sentence(what: &str, exit: &Exit, memory_mb: u64, timeout: Duration) -> Option<String> {
     Some(match exit {
@@ -1130,6 +1170,22 @@ mod tests {
         assert!(!looks_like_sha("release"));
         assert!(!looks_like_sha("abc"));
         assert!(looks_like_sha("deadbee"));
+    }
+
+    #[test]
+    fn the_runtime_line_names_a_changed_version_or_kind_and_nothing_else() {
+        assert_eq!(
+            runtime_line((RuntimeKind::Bun, "1.4.4"), (RuntimeKind::Bun, "1.4.2")).as_deref(),
+            Some("Runtime: Bun 1.4.4 → 1.4.2, from ferrum.toml")
+        );
+        assert_eq!(
+            runtime_line((RuntimeKind::Node, "22.11.0"), (RuntimeKind::Bun, "1.4.5")).as_deref(),
+            Some("Runtime: Node 22.11.0 → Bun 1.4.5, from ferrum.toml")
+        );
+        assert_eq!(
+            runtime_line((RuntimeKind::Bun, "1.4.5"), (RuntimeKind::Bun, "1.4.5")),
+            None
+        );
     }
 
     #[test]

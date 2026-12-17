@@ -2,8 +2,9 @@ mod support;
 
 use axum::http::StatusCode;
 use ferrum_core::github::webhook;
+use ferrum_core::runtime::RuntimeKind;
 use ferrum_platform::Exit;
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::github_stub::{HEAD_MESSAGE, HEAD_SHA};
 use support::{
     Harness, StubHealth, WEBHOOK_SECRET, push_payload, signed_in, signed_in_and_connected,
@@ -455,4 +456,135 @@ async fn a_deploy_needs_github_and_says_so() {
             .status,
         StatusCode::NOT_FOUND
     );
+}
+
+/// A folder app on Bun 1.4.4 that follows its file, with Bun 1.4.2 installed beside it.
+async fn following_bun_app(h: &Harness, cookie: &str) {
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.4").await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.2").await;
+    let mut json: Value = serde_json::from_str(&static_app_json("ledger")).unwrap();
+    json["follow_repo_file"] = true.into();
+    json["runtime"] = "bun".into();
+    json["toolchain"] = "bun".into();
+    json["runtime_version"] = "1.4.4".into();
+    h.create_app_from(&json.to_string(), cookie).await;
+}
+
+async fn deploy_ledger(h: &Harness, cookie: &str) -> (String, Value) {
+    let res = h
+        .post_with_cookie("/api/apps/ledger/deploys", "", cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.json);
+    let id = res.json["id"].as_str().unwrap().to_string();
+    let done = h.wait_for_deploy(&id, cookie).await;
+    (id, done["outcome"].clone())
+}
+
+async fn file_record(h: &Harness, cookie: &str) -> Value {
+    h.get_with_cookie("/api/apps/ledger", cookie).await.json["file_record"].clone()
+}
+
+#[tokio::test]
+async fn a_deploy_records_what_its_file_stated_and_a_failed_one_puts_the_previous_record_back() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    following_bun_app(&h, &cookie).await;
+    h.platform
+        .serve_clone(&[("ferrum.toml", "runtime = \"bun\"\nversion = \"1.4.2\"\n")]);
+
+    let (id, outcome) = deploy_ledger(&h, &cookie).await;
+    assert_eq!(outcome, "Live");
+    let stated = json!({ "runtime": "bun", "version": "1.4.2" });
+    assert_eq!(file_record(&h, &cookie).await, stated);
+    let log = h
+        .stream_with_cookie(&format!("/api/deploys/{id}/log"), &cookie)
+        .await;
+    assert!(
+        log.text
+            .contains("Runtime: Bun 1.4.4 → 1.4.2, from ferrum.toml"),
+        "{}",
+        log.text
+    );
+
+    h.platform.serve_clone(&[(
+        "ferrum.toml",
+        "runtime = \"bun\"\nversion = \"1.4.2\"\ninstall = \"bun install\"\n",
+    )]);
+    h.platform
+        .script_run("bun run build", &["Type error"], Exit::Code(1));
+    let (id, outcome) = deploy_ledger(&h, &cookie).await;
+    assert_eq!(outcome, "Failed");
+    assert_eq!(file_record(&h, &cookie).await, stated);
+    let log = h
+        .stream_with_cookie(&format!("/api/deploys/{id}/log"), &cookie)
+        .await;
+    assert!(
+        !log.text.contains("Runtime:"),
+        "the runtime did not change: {}",
+        log.text
+    );
+}
+
+#[tokio::test]
+async fn a_tag_without_a_file_records_nothing_stated_and_keeps_every_field() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    following_bun_app(&h, &cookie).await;
+    let stated = json!({ "runtime": "bun", "version": "1.4.2" });
+    h.platform
+        .serve_clone(&[("ferrum.toml", "runtime = \"bun\"\nversion = \"1.4.2\"\n")]);
+    assert_eq!(deploy_ledger(&h, &cookie).await.1, "Live");
+    let before = h.get_with_cookie("/api/apps/ledger", &cookie).await.json;
+
+    h.platform.serve_clone(&[]);
+    assert_eq!(deploy_ledger(&h, &cookie).await.1, "Live");
+    let after = h.get_with_cookie("/api/apps/ledger", &cookie).await.json;
+    assert_eq!(after["file_record"], json!({}));
+    for field in [
+        "runtime",
+        "toolchain",
+        "runtime_version",
+        "commands",
+        "routes",
+    ] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    assert_eq!(after["processes"], before["processes"]);
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "runtime = \"bun\"\nversion = \"1.4.2\"\n")]);
+    assert_eq!(deploy_ledger(&h, &cookie).await.1, "Live");
+    assert_eq!(file_record(&h, &cookie).await, stated);
+    h.platform.serve_clone(&[]);
+    h.platform
+        .script_run("bun run build", &["Type error"], Exit::Code(1));
+    assert_eq!(deploy_ledger(&h, &cookie).await.1, "Failed");
+    assert_eq!(file_record(&h, &cookie).await, stated);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deploy_applies_its_file_when_follow_is_turned_off_while_it_runs() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    following_bun_app(&h, &cookie).await;
+    h.platform
+        .serve_clone(&[("ferrum.toml", "runtime = \"bun\"\nversion = \"1.4.2\"\n")]);
+    let gate = h.platform.gate("git_clone");
+
+    let res = h
+        .post_with_cookie("/api/apps/ledger/deploys", "", &cookie)
+        .await;
+    let id = res.json["id"].as_str().unwrap().to_string();
+    wait_for_state(&h, &id, &cookie, "Cloning").await;
+    let off = h
+        .patch_with_cookie("/api/apps/ledger", r#"{"follow_repo_file":false}"#, &cookie)
+        .await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.json);
+    gate.open();
+
+    assert_eq!(h.wait_for_deploy(&id, &cookie).await["outcome"], "Live");
+    let app = h.get_with_cookie("/api/apps/ledger", &cookie).await.json;
+    assert_eq!(app["runtime_version"], "1.4.2");
+    assert_eq!(
+        app["file_record"],
+        json!({ "runtime": "bun", "version": "1.4.2" })
+    );
+    assert_eq!(app["follow_repo_file"], false);
 }

@@ -252,6 +252,42 @@ async fn creating_an_app_provisions_it_and_returns_never_deployed() {
 }
 
 #[tokio::test]
+async fn an_app_created_following_its_file_records_what_the_tag_s_file_states() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    h.pretend_toolchain(RuntimeKind::Node, "22.11.0").await;
+    github.serve_repo(
+        "irixsoft/ledger",
+        &[("apps/web/ferrum.toml", "runtime = \"node\"\n")],
+    );
+    let create = |slug: &str, follows: bool| {
+        let mut json: serde_json::Value = serde_json::from_str(&new_app_json(slug)).unwrap();
+        json["follow_repo_file"] = follows.into();
+        json["root"] = "apps/web".into();
+        json.to_string()
+    };
+
+    let res = h
+        .post_with_cookie("/api/apps", &create("ledger", true), &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.json);
+    assert_eq!(
+        res.json["file_record"],
+        serde_json::json!({ "runtime": "node" })
+    );
+    let got = h.get_with_cookie("/api/apps/ledger", &cookie).await;
+    assert_eq!(
+        got.json["file_record"],
+        serde_json::json!({ "runtime": "node" })
+    );
+
+    let res = h
+        .post_with_cookie("/api/apps", &create("docs", false), &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.json);
+    assert!(res.json["file_record"].is_null(), "{}", res.json);
+}
+
+#[tokio::test]
 async fn creating_an_app_needs_its_toolchain_installed_first() {
     let (h, cookie, _github) = signed_in_and_connected().await;
     let res = h

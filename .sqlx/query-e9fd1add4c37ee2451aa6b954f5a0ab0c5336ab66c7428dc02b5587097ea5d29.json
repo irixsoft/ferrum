@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO apps (id, slug, name, repository, git_ref, tracking, root, runtime, toolchain,\n                           runtime_version, install_cmd, build_cmd, migrate_cmd, startup_budget_secs,\n                           cpu_percent, pause_for_migrations, follow_repo_file, file_record)\n         VALUES (?, ?, ?, ?, ?, 'releases', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 17
+    },
+    "nullable": []
+  },
+  "hash": "e9fd1add4c37ee2451aa6b954f5a0ab0c5336ab66c7428dc02b5587097ea5d29"
+}

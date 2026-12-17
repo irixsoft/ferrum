@@ -9,6 +9,7 @@ use ferrum_core::apps::domains::{self, DomainChange, NewDomain};
 use ferrum_core::apps::{self, App, AppChanges, AppError, NewApp, env, packages, provision};
 use ferrum_core::deploy::{self, Outcome, maintenance, releases};
 use ferrum_core::detect::{self, DetectError, Detected};
+use ferrum_core::manifest::{self, FileRecord, TOML_NAME};
 use ferrum_core::redis::{self, RedisError};
 use ferrum_core::runtime::toolchain;
 use ferrum_core::{certs, github, metrics, postgres};
@@ -159,10 +160,36 @@ async fn inspect(
     })
 }
 
+/// What the tag's ferrum.toml states, `{}` when the tag has none and `None` when it could not
+/// be read.
+async fn record_at_tag(app: &AppState, new: &NewApp) -> Option<FileRecord> {
+    let root = new.root.trim_matches('/');
+    let path = match root {
+        "" => TOML_NAME.to_string(),
+        _ => format!("{root}/{TOML_NAME}"),
+    };
+    let read = app
+        .github
+        .file(&app.db, &new.repository, &new.git_ref, &path)
+        .await;
+    match read.map(|text| text.map(|t| manifest::parse_toml(&t))) {
+        Ok(None) => Some(FileRecord::default()),
+        Ok(Some(Ok(toml))) => Some(FileRecord::of(&toml)),
+        Ok(Some(Err(e))) => {
+            tracing::warn!(app = %new.slug, error = %e, "the tag's ferrum.toml could not be read");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(app = %new.slug, error = %e, "reading the tag's ferrum.toml");
+            None
+        }
+    }
+}
+
 async fn create(
     Extract(app): Extract<AppState>,
     _: Caller,
-    Json(new): Json<NewApp>,
+    Json(mut new): Json<NewApp>,
 ) -> ApiResult<(StatusCode, Json<apps::App>)> {
     apps::validate(&new).map_err(|e| app_error(e.into()))?;
     if toolchain::find(&app.db, new.toolchain, &new.runtime_version)
@@ -173,6 +200,9 @@ async fn create(
             "{} {} is not installed yet.",
             new.toolchain, new.runtime_version
         )));
+    }
+    if new.follow_repo_file {
+        new.file_record = record_at_tag(&app, &new).await;
     }
 
     let preexisting = packages::install(app.platform.as_ref(), &new.packages)
