@@ -541,8 +541,23 @@ export interface JobStatus {
   error: string | null;
 }
 
+export interface Firewall {
+  enabled: boolean;
+  ssh_port: number;
+  rules: FirewallRule[];
+  persisted: boolean;
+}
+
+/** An empty `from` means Anywhere. */
+export interface NewFirewallRule {
+  port: string;
+  protocol: "tcp" | "udp" | "both";
+  from: string;
+  note: string;
+}
+
 export interface Security {
-  firewall: { enabled: boolean; ssh_port: number; rules: FirewallRule[]; persisted: boolean };
+  firewall: Firewall;
   bans: { installed: boolean; jails: string[]; banned: BannedIp[]; allowlist: string[] };
   updates: { enabled: boolean };
   ssh: { port: number; password_auth: boolean; keys: KeyFingerprint[] };

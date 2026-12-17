@@ -5,7 +5,10 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State as Extract};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get, routing::post};
-use ferrum_core::security::{self, Security, SecurityError, bans, firewall, ssh, updates};
+use ferrum_core::security::firewall::NewRule;
+use ferrum_core::security::{
+    self, Firewall, Security, SecurityError, bans, firewall, ssh, updates,
+};
 use ferrum_core::setup;
 use ferrum_platform::PlatformError;
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/security", get(status))
         .route("/api/security/firewall", post(enable_firewall))
+        .route("/api/security/firewall/rules", post(add_rule))
         .route("/api/security/fail2ban", post(enable_fail2ban))
         .route("/api/security/updates", post(enable_updates))
         .route("/api/security/bans/{ip}/unban", post(unban))
@@ -110,6 +114,21 @@ async fn enable_firewall(
     accepted(&app).await
 }
 
+async fn add_rule(
+    Extract(app): Extract<AppState>,
+    caller: Caller,
+    body: Result<Json<NewRule>, JsonRejection>,
+) -> ApiResult<Json<Firewall>> {
+    caller.person()?;
+    let Json(rule) = body?;
+    let platform = app.platform.clone();
+    let firewall = tokio::task::spawn_blocking(move || firewall::add(platform.as_ref(), &rule))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(security_error)?;
+    Ok(Json(firewall))
+}
+
 async fn enable_fail2ban(
     Extract(app): Extract<AppState>,
     caller: Caller,
@@ -188,7 +207,9 @@ async fn disable_passwords(
 
 fn security_error(e: anyhow::Error) -> ApiError {
     match e.downcast_ref::<SecurityError>() {
-        Some(SecurityError::AlreadyEnabled) => ApiError::conflict(e.to_string()),
+        Some(
+            SecurityError::AlreadyEnabled | SecurityError::FirewallOff | SecurityError::RuleExists,
+        ) => ApiError::conflict(e.to_string()),
         Some(SecurityError::NotBanned(_)) => ApiError::not_found(e.to_string()),
         Some(_) => ApiError::bad_request(e.to_string()),
         None => match e.downcast_ref::<PlatformError>() {

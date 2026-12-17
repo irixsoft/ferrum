@@ -934,6 +934,26 @@ impl Platform for FakePlatform {
         Ok(())
     }
 
+    fn ufw_add(&self, rule: &FirewallRule) -> Result<(), PlatformError> {
+        let spec = match &rule.protocol {
+            Some(protocol) => format!("{}/{protocol}", rule.port),
+            None => rule.port.clone(),
+        };
+        self.record(format!("ufw_add {spec} from {}", rule.from))?;
+        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
+        let rules = match inner.ufw.as_mut() {
+            Some(active) => active,
+            None => &mut inner.ufw_pending,
+        };
+        match rules.iter_mut().find(|r| r.same_rule(rule)) {
+            Some(held) if held.ip != rule.ip => held.ip = IpVersion::Both,
+            Some(_) => {}
+            None => rules.push(rule.clone()),
+        }
+        Ok(())
+    }
+
     fn ufw_enable(&self) -> Result<(), PlatformError> {
         self.record("ufw_enable".into())?;
         let mut inner = self.inner.lock().unwrap();
