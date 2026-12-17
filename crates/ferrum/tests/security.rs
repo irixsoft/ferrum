@@ -1,6 +1,7 @@
 mod support;
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use ferrum_platform::ubuntu::{APT_AUTO_UPGRADES, FAIL2BAN_JAIL_LOCAL, SSHD_DROPIN};
 use ferrum_platform::{Platform, Sshd};
 use support::{HOSTNAME, signed_in};
@@ -338,4 +339,62 @@ async fn an_add_is_refused_while_the_firewall_is_off_and_each_refusal_has_its_me
         .await;
     assert_eq!(host.status, StatusCode::BAD_REQUEST);
     assert_eq!(host.json["error"], "The host refused: scripted failure");
+}
+
+const TURN: &str = r#"{"port":"3478","protocol":"udp","destination":null,"from":"Anywhere","action":"allow","direction":"in","ip":"both","note":"coturn","protected":false}"#;
+
+#[tokio::test]
+async fn a_write_token_is_refused_a_rule_removal_and_the_rule_stays() {
+    let (h, cookie) = signed_in().await;
+    h.platform.set_ufw(Some(Vec::new()));
+    let added = h.post_with_cookie(RULES, COTURN, &cookie).await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.json);
+    let token = h.machine_token(false).await;
+    for body in [TURN, "", r#"{"port":3478}"#] {
+        let refused = h
+            .send(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(RULES)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(refused.json["error"], "Sign in to the panel to do that.");
+    }
+    assert!(h.platform.calls_matching("ufw_delete").is_empty());
+    assert_eq!(h.platform.ufw_status().unwrap().unwrap().len(), 1);
+
+    let ssh = TURN.replace(r#""3478","protocol":"udp""#, r#""22","protocol":"tcp""#);
+    h.platform.set_ufw(Some(vec![
+        serde_json::from_str(TURN).unwrap(),
+        serde_json::from_str(&ssh).unwrap(),
+    ]));
+    let listed = h.get_with_cookie("/api/security", &cookie).await;
+    let protected: Vec<&serde_json::Value> = listed.json["firewall"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["protected"])
+        .collect();
+    assert_eq!(protected, [false, true]);
+    let kept = h.delete_json_with_cookie(RULES, &ssh, &cookie).await;
+    assert_eq!(kept.status, StatusCode::CONFLICT, "{}", kept.json);
+    assert_eq!(
+        kept.json["error"],
+        "That rule is Protected and cannot be removed."
+    );
+    let removed = h.delete_json_with_cookie(RULES, TURN, &cookie).await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.json);
+    assert_eq!(removed.json["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(removed.json["rules"][0]["port"], "22");
+    assert_eq!(removed.json["rules"][0]["protected"], true);
+
+    h.platform.set_ufw(None);
+    let off = h.delete_json_with_cookie(RULES, TURN, &cookie).await;
+    assert_eq!(off.status, StatusCode::CONFLICT, "{}", off.json);
+    assert_eq!(off.json["error"], "The firewall is off; turn it on first.");
 }

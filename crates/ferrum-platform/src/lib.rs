@@ -62,7 +62,7 @@ pub struct DiskUsage {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleAction {
     Allow,
@@ -71,14 +71,14 @@ pub enum RuleAction {
     Limit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
     In,
     Out,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IpVersion {
     Both,
@@ -86,7 +86,14 @@ pub enum IpVersion {
     V6,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+/// ufw's `log` and `log-all`, which a delete must repeat for ufw to find the rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleLog {
+    Log,
+    LogAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FirewallRule {
     /// A port, a `low:high` range, a profile name, or `Anywhere` for a rule that names no port.
     pub port: String,
@@ -97,6 +104,8 @@ pub struct FirewallRule {
     pub direction: Direction,
     pub ip: IpVersion,
     pub note: Option<String>,
+    #[serde(skip)]
+    pub log: Option<RuleLog>,
 }
 
 impl FirewallRule {
@@ -313,6 +322,10 @@ pub trait Platform: Send + Sync {
     fn ufw_apply(&self, allow: &[&str]) -> Result<(), PlatformError>;
     /// One ufw call, the note as its comment; ufw takes the IP families from the source, not `ip`.
     fn ufw_add(&self, rule: &FirewallRule) -> Result<(), PlatformError>;
+    /// Deletes by rule spec, never by number: a rule from Anywhere loses both halves in one call.
+    fn ufw_delete(&self, rule: &FirewallRule) -> Result<(), PlatformError>;
+    /// The ports `ufw app info <profile>` lists, as ufw writes them: `22/tcp`, `80,443/tcp`.
+    fn ufw_app_ports(&self, profile: &str) -> Result<Vec<String>, PlatformError>;
     fn ufw_enable(&self) -> Result<(), PlatformError>;
     fn iptables_restore(&self, rules: &str) -> Result<(), PlatformError>;
     fn iptables_flush(&self) -> Result<(), PlatformError>;

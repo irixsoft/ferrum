@@ -518,6 +518,8 @@ export interface FirewallRule {
   direction: RuleDirection;
   ip: IpVersion;
   note: string | null;
+  /** SSH, 80 or 443 from Anywhere: the panel offers no Remove and the API refuses one. */
+  protected: boolean;
 }
 
 export interface BannedIp {

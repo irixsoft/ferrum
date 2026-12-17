@@ -10,6 +10,13 @@ use std::time::Duration;
 
 const FAKE_HEAD: &str = "0000000000000000000000000000000000000000";
 const FOLLOW_POLL: Duration = Duration::from_millis(10);
+/// The profiles Ubuntu's openssh-server and nginx packages install, as `ufw app info` lists them.
+const APP_PROFILES: [(&str, &str); 4] = [
+    ("OpenSSH", "22/tcp"),
+    ("Nginx Full", "80,443/tcp"),
+    ("Nginx HTTP", "80/tcp"),
+    ("Nginx HTTPS", "443/tcp"),
+];
 
 type Latch = Arc<(Mutex<bool>, Condvar)>;
 
@@ -923,6 +930,7 @@ impl Platform for FakePlatform {
                     direction: Direction::In,
                     ip: IpVersion::Both,
                     note: None,
+                    log: None,
                 }
             })
             .collect();
@@ -952,6 +960,41 @@ impl Platform for FakePlatform {
             None => rules.push(rule.clone()),
         }
         Ok(())
+    }
+
+    fn ufw_delete(&self, rule: &FirewallRule) -> Result<(), PlatformError> {
+        let spec = match &rule.protocol {
+            Some(protocol) => format!("{}/{protocol}", rule.port),
+            None => rule.port.clone(),
+        };
+        let call = format!("ufw_delete {spec} from {}", rule.from);
+        self.record(call.clone())?;
+        let mut inner = self.inner.lock().unwrap();
+        let deleted = inner.ufw.as_mut().is_some_and(|held| {
+            let before = held.len();
+            held.retain(|r| !r.same_rule(rule));
+            held.len() < before
+        });
+        if !deleted {
+            return Err(PlatformError::Command {
+                cmd: call,
+                code: 0,
+                stderr: "Could not delete non-existent rule".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn ufw_app_ports(&self, profile: &str) -> Result<Vec<String>, PlatformError> {
+        self.record(format!("ufw_app_ports {profile}"))?;
+        match APP_PROFILES.iter().find(|(name, _)| *name == profile) {
+            Some((_, ports)) => Ok(vec![ports.to_string()]),
+            None => Err(PlatformError::Command {
+                cmd: format!("ufw app info {profile}"),
+                code: 1,
+                stderr: format!("ERROR: Could not find profile '{profile}'"),
+            }),
+        }
     }
 
     fn ufw_enable(&self) -> Result<(), PlatformError> {

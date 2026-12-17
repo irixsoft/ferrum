@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
-import { useAddFirewallRule, useEnableFirewall } from "@/lib/api";
+import { useAddFirewallRule, useEnableFirewall, useRemoveFirewallRule } from "@/lib/api";
+import { removeQuestion, rulePort } from "@/lib/firewall";
 import type { Firewall, FirewallRule, IpVersion, JobStatus, NewFirewallRule } from "@/types/api";
 import { EnableButton, enableFailure } from "@/components/EnableButton";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
@@ -8,6 +9,7 @@ import { Button } from "@/components/ui/Button";
 import { Code } from "@/components/ui/Code";
 import { Row } from "@/components/ui/Row";
 import { Segmented } from "@/components/ui/Segmented";
+import { Sheet } from "@/components/ui/Sheet";
 
 const INPUT =
   "h-9 px-3 bg-inset border border-line-strong rounded-control text-sm text-ink placeholder:text-ink-4 w-full";
@@ -31,6 +33,7 @@ export function FirewallCard({ firewall, job }: { firewall: Firewall; job: JobSt
   const enable = useEnableFirewall();
   const failed = enableFailure(job, enable);
   const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState<FirewallRule | null>(null);
   return (
     <Card className="h-full">
       <CardHeader
@@ -60,7 +63,7 @@ export function FirewallCard({ firewall, job }: { firewall: Firewall; job: JobSt
         ) : firewall.rules.length ? (
           <dl>
             {firewall.rules.map((r) => (
-              <RuleRow key={ruleKey(r)} rule={r} />
+              <RuleRow key={ruleKey(r)} rule={r} onRemove={() => setRemoving(r)} />
             ))}
           </dl>
         ) : (
@@ -75,16 +78,17 @@ export function FirewallCard({ firewall, job }: { firewall: Firewall; job: JobSt
         ) : null}
         {failed ? <p className="text-[12.5px] text-fail mt-3">{failed}</p> : null}
       </CardBody>
+      <RemoveRule rule={firewall.enabled ? removing : null} onClose={() => setRemoving(null)} />
     </Card>
   );
 }
 
-function RuleRow({ rule }: { rule: FirewallRule }) {
+function RuleRow({ rule, onRemove }: { rule: FirewallRule; onRemove: () => void }) {
   return (
     <Row
       label={
         <>
-          <Code>{rule.protocol ? `${rule.port}/${rule.protocol}` : rule.port}</Code>
+          <Code>{rulePort(rule)}</Code>
           {rule.destination ? <span className="ml-1.5">to {rule.destination}</span> : null}
         </>
       }
@@ -94,8 +98,48 @@ function RuleRow({ rule }: { rule: FirewallRule }) {
         <Badge tone={rule.action === "allow" ? "ok" : "neutral"}>{rule.action}</Badge>
         <Badge>{IP_VERSION[rule.ip]}</Badge>
         {rule.direction === "out" ? <Badge tone="hold">out</Badge> : null}
+        {rule.protected ? (
+          <span className="text-[12px] text-ink-4 ml-1">Protected</span>
+        ) : (
+          <Button size="sm" variant="ghost" onClick={onRemove}>
+            Remove
+          </Button>
+        )}
       </span>
     </Row>
+  );
+}
+
+function RemoveRule({ rule, onClose }: { rule: FirewallRule | null; onClose: () => void }) {
+  const remove = useRemoveFirewallRule();
+  const close = () => {
+    remove.reset();
+    onClose();
+  };
+  return (
+    <Sheet
+      open={rule !== null}
+      onClose={close}
+      title="Remove rule"
+      side="center"
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" onClick={close}>
+            Cancel
+          </Button>
+          <Button
+            variant="danger"
+            disabled={!rule || remove.isPending}
+            onClick={() => rule && remove.mutate(rule, { onSuccess: close })}
+          >
+            Remove
+          </Button>
+        </div>
+      }
+    >
+      {rule ? <p className="text-[13px] text-ink-2 leading-relaxed">{removeQuestion(rule)}</p> : null}
+      {remove.error ? <p className="text-[12.5px] text-fail mt-2">{remove.error.message}</p> : null}
+    </Sheet>
   );
 }
 

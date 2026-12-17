@@ -1,7 +1,8 @@
 use crate::exec::{Exit, Spawn, Stream};
 use crate::{
     Ban, CgroupStats, Direction, DiskUsage, FirewallRule, IpVersion, JournalLine, KeyFingerprint,
-    MemInfo, Platform, PlatformError, ProcStat, RuleAction, RunSpec, ServiceAction, Sshd, exec,
+    MemInfo, Platform, PlatformError, ProcStat, RuleAction, RuleLog, RunSpec, ServiceAction, Sshd,
+    exec,
 };
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -48,6 +49,8 @@ const HOME_DIR: &str = "/home";
 const AUTHORIZED_KEYS: &str = ".ssh/authorized_keys";
 const UFW_INACTIVE: &str = "Status: inactive";
 const UFW_ANYWHERE: &str = "Anywhere";
+/// ufw exits 0 when a delete matches nothing, saying only this.
+const UFW_NOT_DELETED: &str = "Could not delete non-existent rule";
 const KEYS_FILE_MARK: &str = "==> ";
 const DEFAULT_SSH_PORT: u16 = 22;
 const GIT_ENV: [(&str, &str); 1] = [("GIT_TERMINAL_PROMPT", "0")];
@@ -345,23 +348,33 @@ pub fn parse_ufw_status(text: &str) -> Option<Vec<FirewallRule>> {
     Some(rules)
 }
 
-fn ufw_add_argv(rule: &FirewallRule) -> Vec<&str> {
-    let action = match rule.action {
+fn ufw_action_word(action: RuleAction) -> &'static str {
+    match action {
         RuleAction::Allow => "allow",
         RuleAction::Deny => "deny",
         RuleAction::Reject => "reject",
         RuleAction::Limit => "limit",
-    };
-    let direction = match rule.direction {
+    }
+}
+
+fn ufw_direction_word(direction: Direction) -> &'static str {
+    match direction {
         Direction::In => "in",
         Direction::Out => "out",
-    };
+    }
+}
+
+fn ufw_add_argv(rule: &FirewallRule) -> Vec<&str> {
     let from = if rule.from == UFW_ANYWHERE {
         "any"
     } else {
         &rule.from
     };
-    let mut argv = vec!["ufw", action, direction];
+    let mut argv = vec![
+        "ufw",
+        ufw_action_word(rule.action),
+        ufw_direction_word(rule.direction),
+    ];
     if let Some(protocol) = &rule.protocol {
         argv.extend(["proto", protocol]);
     }
@@ -377,6 +390,70 @@ fn ufw_add_argv(rule: &FirewallRule) -> Vec<&str> {
         argv.extend(["comment", note]);
     }
     argv
+}
+
+/// The rule as ufw holds it, without its comment: ufw matches a delete naming no comment whatever
+/// the rule's comment is. `any` reaches both families; one family's Anywhere is its zero network.
+fn ufw_delete_argv(rule: &FirewallRule) -> Vec<String> {
+    let anywhere = match rule.ip {
+        IpVersion::Both => "any",
+        IpVersion::V4 => "0.0.0.0/0",
+        IpVersion::V6 => "::/0",
+    };
+    let source = UfwTarget::parse(&rule.from);
+    let (to, to_interface) = match rule.destination.as_deref() {
+        None => (None, None),
+        Some(cell) => match cell.strip_prefix("on ") {
+            Some(iface) => (None, Some(iface)),
+            None => match cell.rsplit_once(" on ") {
+                Some((address, iface)) => (Some(address), Some(iface)),
+                None => (Some(cell), None),
+            },
+        },
+    };
+    let profile = |port: &str| port != UFW_ANYWHERE && !is_port_spec(port);
+    let mut argv = vec![
+        "ufw",
+        "delete",
+        ufw_action_word(rule.action),
+        ufw_direction_word(rule.direction),
+    ];
+    if let Some(iface) = to_interface.or(source.interface.as_deref()) {
+        argv.extend(["on", iface]);
+    }
+    match rule.log {
+        Some(RuleLog::Log) => argv.push("log"),
+        Some(RuleLog::LogAll) => argv.push("log-all"),
+        None => {}
+    }
+    if let Some(protocol) = rule.protocol.as_deref().or(source.protocol.as_deref())
+        && !profile(&rule.port)
+        && !profile(&source.port)
+    {
+        argv.extend(["proto", protocol]);
+    }
+    for (side, address, port) in [
+        ("from", source.address.as_deref(), source.port.as_str()),
+        ("to", to, rule.port.as_str()),
+    ] {
+        argv.extend([side, address.unwrap_or(anywhere)]);
+        if profile(port) {
+            argv.extend(["app", port]);
+        } else if port != UFW_ANYWHERE {
+            argv.extend(["port", port]);
+        }
+    }
+    argv.into_iter().map(str::to_string).collect()
+}
+
+/// The indented lines under `Port:` or `Ports:` in `ufw app info`.
+fn parse_ufw_app_ports(text: &str) -> Vec<String> {
+    text.lines()
+        .skip_while(|l| !matches!(l.trim(), "Port:" | "Ports:"))
+        .skip(1)
+        .take_while(|l| l.starts_with(' ') && !l.trim().is_empty())
+        .map(|l| l.trim().to_string())
+        .collect()
 }
 
 fn ufw_action(word: &str) -> Option<RuleAction> {
@@ -405,6 +482,11 @@ fn parse_ufw_row(line: &str) -> Option<FirewallRule> {
         Direction::In
     };
     let mut source = &words[at + 2..];
+    let log = match source.last() {
+        Some(&"(log)") => Some(RuleLog::Log),
+        Some(&"(log-all)") => Some(RuleLog::LogAll),
+        _ => None,
+    };
     if source.last().is_some_and(|w| w.starts_with("(log")) {
         source = &source[..source.len() - 1];
     }
@@ -434,6 +516,7 @@ fn parse_ufw_row(line: &str) -> Option<FirewallRule> {
         direction,
         ip: if v6 { IpVersion::V6 } else { IpVersion::V4 },
         note: note.map(str::to_string),
+        log,
     })
 }
 
@@ -1464,6 +1547,23 @@ impl Platform for Ubuntu {
         exec::run(&ufw_add_argv(rule)).map(|_| ())
     }
 
+    fn ufw_delete(&self, rule: &FirewallRule) -> Result<(), PlatformError> {
+        let argv = ufw_delete_argv(rule);
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if exec::run(&argv)?.contains(UFW_NOT_DELETED) {
+            return Err(PlatformError::Command {
+                cmd: argv.join(" "),
+                code: 0,
+                stderr: UFW_NOT_DELETED.into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn ufw_app_ports(&self, profile: &str) -> Result<Vec<String>, PlatformError> {
+        exec::run(&["ufw", "app", "info", profile]).map(|out| parse_ufw_app_ports(&out))
+    }
+
     fn ufw_enable(&self) -> Result<(), PlatformError> {
         exec::run(&["ufw", "--force", "enable"]).map(|_| ())
     }
@@ -2102,6 +2202,7 @@ Anywhere                   DENY IN     198.51.100.7
             direction: Direction::In,
             ip: IpVersion::Both,
             note: None,
+            log: None,
         }
     }
 
@@ -2248,6 +2349,7 @@ Anywhere                   ALLOW IN    10.0.0.0/8/udp
             direction: Direction::In,
             ip: IpVersion::Both,
             note: Some("coturn".into()),
+            log: None,
         };
         assert_eq!(
             ufw_add_argv(&rule),
@@ -2279,6 +2381,55 @@ Anywhere                   ALLOW IN    10.0.0.0/8/udp
                 "49160:49200"
             ]
         );
+    }
+
+    #[test]
+    fn every_rule_ufw_prints_is_deleted_by_its_spec_both_halves_at_once() {
+        let rules = parse_ufw_status(UFW_VERBOSE_MIXED).unwrap();
+        let deleted: Vec<String> = rules.iter().map(|r| ufw_delete_argv(r).join(" ")).collect();
+        assert_eq!(
+            deleted,
+            [
+                "ufw delete allow in from any to any app OpenSSH",
+                "ufw delete allow in from any to any app Nginx Full",
+                "ufw delete allow in proto udp from any to any port 3478",
+                "ufw delete allow in proto tcp from any to any port 3478",
+                "ufw delete limit in log proto tcp from any to any port 2222",
+                "ufw delete reject in from 0.0.0.0/0 to 0.0.0.0/0 port 23",
+                "ufw delete allow in proto tcp from 203.0.113.0/24 to 0.0.0.0/0 port 8080",
+                "ufw delete deny in from 198.51.100.7 to 0.0.0.0/0",
+                "ufw delete allow in proto tcp from 10.0.0.0/8 to 10.0.0.5 port 5432",
+                "ufw delete allow in proto tcp from 2001:db8::/32 to ::/0 port 8080",
+                "ufw delete allow in proto tcp from 2001:0db8:85a3:0000:0000:8a2e:0370:7334 to 2001:db8:85a3::8a2e:370:7334 port 443",
+                "ufw delete deny out proto tcp from any to any port 25",
+            ]
+        );
+        let on = parse_ufw_status(
+            "Status: active\n\nTo Action From\n-- ------ ----\n\
+             10.0.0.5 3478/udp on eth0  ALLOW IN    Anywhere                   # coturn\n\
+             25/tcp                     DENY OUT    Anywhere on eth1           (log-all)\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ufw_delete_argv(&on[0]).join(" "),
+            "ufw delete allow in on eth0 proto udp from 0.0.0.0/0 to 10.0.0.5 port 3478"
+        );
+        assert_eq!(
+            ufw_delete_argv(&on[1]).join(" "),
+            "ufw delete deny out on eth1 log-all proto tcp from 0.0.0.0/0 to 0.0.0.0/0 port 25"
+        );
+    }
+
+    #[test]
+    fn a_profiles_ports_are_the_lines_under_its_port_heading() {
+        let openssh = "Profile: OpenSSH\nTitle: Secure shell server, an rshd replacement\n\
+                       Description: OpenSSH is a free implementation of the Secure Shell protocol.\n\n\
+                       Port:\n  22/tcp\n";
+        assert_eq!(parse_ufw_app_ports(openssh), ["22/tcp"]);
+        let nginx = "Profile: Nginx Full\nTitle: Web Server (Nginx, HTTP + HTTPS)\n\
+                     Description: Small, but very powerful and efficient web server\n\n\
+                     Ports:\n  80,443/tcp\n";
+        assert_eq!(parse_ufw_app_ports(nginx), ["80,443/tcp"]);
     }
 
     #[test]
