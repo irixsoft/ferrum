@@ -504,10 +504,20 @@ export interface MetricSeries {
   values: Record<string, number[]>;
 }
 
+export type RuleAction = "allow" | "deny" | "reject" | "limit";
+export type RuleDirection = "in" | "out";
+export type IpVersion = "both" | "v4" | "v6";
+
 export interface FirewallRule {
+  /** A port, a `low:high` range, a ufw profile name, or "Anywhere" for a rule that names no port. */
   port: string;
-  action: string;
+  protocol: string | null;
+  destination: string | null;
   from: string;
+  action: RuleAction;
+  direction: RuleDirection;
+  ip: IpVersion;
+  note: string | null;
 }
 
 export interface BannedIp {
@@ -522,6 +532,8 @@ export interface KeyFingerprint {
   fingerprint: string;
   comment: string;
   kind: string;
+  /** Every account whose authorized_keys holds the key, root first. */
+  accounts: string[];
 }
 
 export interface JobStatus {

@@ -1,7 +1,7 @@
 use crate::exec::{Exit, Spawn, Stream};
 use crate::{
-    Ban, CgroupStats, DiskUsage, FirewallRule, JournalLine, KeyFingerprint, MemInfo, Platform,
-    PlatformError, ProcStat, RunSpec, ServiceAction, Sshd, exec,
+    Ban, CgroupStats, Direction, DiskUsage, FirewallRule, IpVersion, JournalLine, KeyFingerprint,
+    MemInfo, Platform, PlatformError, ProcStat, RuleAction, RunSpec, ServiceAction, Sshd, exec,
 };
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -47,6 +47,8 @@ pub const ROOT_AUTHORIZED_KEYS: &str = "/root/.ssh/authorized_keys";
 const HOME_DIR: &str = "/home";
 const AUTHORIZED_KEYS: &str = ".ssh/authorized_keys";
 const UFW_INACTIVE: &str = "Status: inactive";
+const UFW_ANYWHERE: &str = "Anywhere";
+const KEYS_FILE_MARK: &str = "==> ";
 const DEFAULT_SSH_PORT: u16 = 22;
 const GIT_ENV: [(&str, &str); 1] = [("GIT_TERMINAL_PROMPT", "0")];
 pub const FERRUM_BIN: &str = "/usr/local/bin/ferrum";
@@ -322,39 +324,188 @@ pub fn tail_lines<R: Read + Seek>(mut file: R, lines: usize) -> Result<Vec<Strin
     Ok(out)
 }
 
-/// `ufw status numbered` rows: `[ 1] 22/tcp   ALLOW IN   Anywhere`; the `(v6)` twins are dropped.
+/// Cells are split at the action word, never by width: a long address overruns its column.
 pub fn parse_ufw_status(text: &str) -> Option<Vec<FirewallRule>> {
     if text.lines().any(|l| l.trim() == UFW_INACTIVE) {
         return None;
     }
-    let rules = text
-        .lines()
-        .filter_map(|line| {
-            let rest = line.trim_start().strip_prefix('[')?;
-            let (_, rest) = rest.split_once(']')?;
-            let cells: Vec<&str> = rest
-                .split("  ")
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .collect();
-            let [port, action, from, ..] = cells.as_slice() else {
-                return None;
-            };
-            if port.ends_with("(v6)") {
-                return None;
+    let mut rules: Vec<FirewallRule> = Vec::new();
+    for half in text.lines().filter_map(parse_ufw_row) {
+        let twin = rules
+            .iter_mut()
+            .find(|r| r.ip != IpVersion::Both && r.ip != half.ip && r.same_rule(&half));
+        match twin {
+            Some(rule) => {
+                rule.ip = IpVersion::Both;
+                rule.note = rule.note.take().or(half.note);
             }
-            Some(FirewallRule {
-                port: port.to_string(),
-                action: action
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase(),
-                from: from.to_string(),
-            })
-        })
-        .collect();
+            None => rules.push(half),
+        }
+    }
     Some(rules)
+}
+
+fn ufw_action(word: &str) -> Option<RuleAction> {
+    match word {
+        "ALLOW" => Some(RuleAction::Allow),
+        "DENY" => Some(RuleAction::Deny),
+        "REJECT" => Some(RuleAction::Reject),
+        "LIMIT" => Some(RuleAction::Limit),
+        _ => None,
+    }
+}
+
+fn parse_ufw_row(line: &str) -> Option<FirewallRule> {
+    let (cells, note) = match line.split_once(" # ") {
+        Some((cells, note)) => (cells, Some(note.trim()).filter(|n| !n.is_empty())),
+        None => (line, None),
+    };
+    let words: Vec<&str> = cells.split_whitespace().collect();
+    let at = words
+        .windows(2)
+        .position(|w| ufw_action(w[0]).is_some() && matches!(w[1], "IN" | "OUT"))?;
+    let action = ufw_action(words[at])?;
+    let direction = if words[at + 1] == "OUT" {
+        Direction::Out
+    } else {
+        Direction::In
+    };
+    let mut source = &words[at + 2..];
+    if source.last().is_some_and(|w| w.starts_with("(log")) {
+        source = &source[..source.len() - 1];
+    }
+    if at == 0 || source.is_empty() {
+        return None;
+    }
+    let to = UfwTarget::parse(&words[..at].join(" "));
+    let source = source.join(" ");
+    let mut from = source.replace(" (v6)", "");
+    let mut from_protocol = None;
+    if !from.contains(' ') && !is_port_spec(&from) {
+        let (address, protocol) = split_protocol(&from);
+        from_protocol = protocol.map(str::to_string);
+        from = address.to_string();
+    }
+    let v6 = to.v6
+        || source.contains("(v6)")
+        || to.address.as_deref().is_some_and(is_ipv6)
+        || from.split(' ').next().is_some_and(is_ipv6);
+    let destination = to.destination();
+    Some(FirewallRule {
+        port: to.port,
+        protocol: to.protocol.or(from_protocol),
+        destination,
+        from,
+        action,
+        direction,
+        ip: if v6 { IpVersion::V6 } else { IpVersion::V4 },
+        note: note.map(str::to_string),
+    })
+}
+
+/// The To cell: `[address] [port[/proto]] [(Profile[ (v6)])][ (v6)][ on iface]`.
+struct UfwTarget {
+    port: String,
+    protocol: Option<String>,
+    address: Option<String>,
+    interface: Option<String>,
+    v6: bool,
+}
+
+impl UfwTarget {
+    fn parse(cell: &str) -> UfwTarget {
+        let (cell, interface) = match cell.rsplit_once(" on ") {
+            Some((rest, iface)) if !iface.contains(' ') && !iface.ends_with(')') => {
+                (rest, Some(iface.to_string()))
+            }
+            _ => (cell, None),
+        };
+        let (cell, mut v6) = match cell.strip_suffix(" (v6)") {
+            Some(rest) => (rest, true),
+            None => (cell, false),
+        };
+        let (cell, profile) = match cell.split_once(" (") {
+            Some((rest, profile)) if profile.ends_with(')') => {
+                let profile = &profile[..profile.len() - 1];
+                let profile = match profile.strip_suffix(" (v6)") {
+                    Some(name) => {
+                        v6 = true;
+                        name
+                    }
+                    None => profile,
+                };
+                (rest, Some(profile.to_string()))
+            }
+            _ => (cell, None),
+        };
+        let (address, port) = match cell.split_once(' ') {
+            Some((address, port)) => (Some(address), Some(port)),
+            None if is_port_spec(cell) => (None, Some(cell)),
+            None => (Some(cell), None),
+        };
+        let (address, port, protocol) = match (address, port) {
+            (address, Some(port)) => {
+                let (port, protocol) = split_protocol(port);
+                (address, Some(port), protocol)
+            }
+            (Some(address), None) => {
+                let (address, protocol) = split_protocol(address);
+                (Some(address), None, protocol)
+            }
+            (None, None) => (None, None, None),
+        };
+        let (port, protocol) = match profile {
+            Some(name) => (name, None),
+            None => (
+                port.unwrap_or(UFW_ANYWHERE).to_string(),
+                protocol.map(str::to_string),
+            ),
+        };
+        UfwTarget {
+            port,
+            protocol,
+            address: address.filter(|a| *a != UFW_ANYWHERE).map(str::to_string),
+            interface,
+            v6,
+        }
+    }
+
+    fn destination(&self) -> Option<String> {
+        match (&self.address, &self.interface) {
+            (Some(address), Some(iface)) => Some(format!("{address} on {iface}")),
+            (Some(address), None) => Some(address.clone()),
+            (None, Some(iface)) => Some(format!("on {iface}")),
+            (None, None) => None,
+        }
+    }
+}
+
+fn split_protocol(cell: &str) -> (&str, Option<&str>) {
+    match cell.rsplit_once('/') {
+        Some((head, proto))
+            if !proto.is_empty() && proto.bytes().all(|b| b.is_ascii_alphabetic()) =>
+        {
+            (head, Some(proto))
+        }
+        _ => (cell, None),
+    }
+}
+
+/// `22`, `49160:49200`, `80,443`, each optionally `/proto`; an IPv6 address never matches.
+fn is_port_spec(cell: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    split_protocol(cell)
+        .0
+        .split(',')
+        .all(|part| match part.split_once(':') {
+            Some((low, high)) => digits(low) && digits(high),
+            None => digits(part),
+        })
+}
+
+fn is_ipv6(address: &str) -> bool {
+    let host = address.split('/').next().unwrap_or(address);
+    host.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 pub fn parse_fail2ban_jails(text: &str) -> Vec<String> {
@@ -416,9 +567,48 @@ pub fn parse_key_fingerprints(text: &str) -> Vec<KeyFingerprint> {
                 fingerprint: fingerprint.to_string(),
                 comment: comment.to_string(),
                 kind: kind.trim_end_matches(')').to_string(),
+                accounts: Vec::new(),
             })
         })
         .collect()
+}
+
+/// Each file's `ssh-keygen -lf` lines follow a `==> <path>` line naming it.
+pub fn parse_authorized_keys(text: &str, root_keys: &str) -> Vec<KeyFingerprint> {
+    let mut keys: Vec<KeyFingerprint> = Vec::new();
+    let mut account: Option<String> = None;
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix(KEYS_FILE_MARK) {
+            account = Some(account_of(path, root_keys));
+            continue;
+        }
+        let Some(account) = &account else { continue };
+        for key in parse_key_fingerprints(line) {
+            match keys.iter_mut().find(|k| k.fingerprint == key.fingerprint) {
+                Some(known) if known.accounts.contains(account) => {}
+                Some(known) => known.accounts.push(account.clone()),
+                None => keys.push(KeyFingerprint {
+                    accounts: vec![account.clone()],
+                    ..key
+                }),
+            }
+        }
+    }
+    for key in &mut keys {
+        key.accounts.sort_by_key(|a| a != "root");
+    }
+    keys
+}
+
+fn account_of(path: &str, root_keys: &str) -> String {
+    if path == root_keys {
+        return "root".into();
+    }
+    path.strip_suffix(AUTHORIZED_KEYS)
+        .map(|home| home.trim_end_matches('/'))
+        .and_then(|home| home.rsplit('/').next())
+        .unwrap_or(path)
+        .to_string()
 }
 
 pub fn redact_url(text: &str, url: &str) -> String {
@@ -493,7 +683,7 @@ fn absent_tool(result: Result<String, PlatformError>) -> Result<Option<String>, 
 
 fn authorized_keys_script(root_keys: &str, homes: &str) -> String {
     format!(
-        "for f in '{root_keys}' '{homes}'/*/{AUTHORIZED_KEYS}; do [ -f \"$f\" ] && ssh-keygen -lf \"$f\"; done; exit 0"
+        "for f in '{root_keys}' '{homes}'/*/{AUTHORIZED_KEYS}; do [ -f \"$f\" ] && echo \"{KEYS_FILE_MARK}$f\" && ssh-keygen -lf \"$f\"; done; exit 0"
     )
 }
 
@@ -1223,7 +1413,7 @@ impl Platform for Ubuntu {
     }
 
     fn ufw_status(&self) -> Result<Option<Vec<FirewallRule>>, PlatformError> {
-        Ok(absent_tool(exec::run(&["ufw", "status", "numbered"]))?
+        Ok(absent_tool(exec::run(&["ufw", "status", "verbose"]))?
             .and_then(|out| parse_ufw_status(&out)))
     }
 
@@ -1295,7 +1485,7 @@ impl Platform for Ubuntu {
             "-c",
             &script,
         ])?;
-        Ok(parse_key_fingerprints(&out))
+        Ok(parse_authorized_keys(&out, ROOT_AUTHORIZED_KEYS))
     }
 
     fn self_check(&self, binary: &Path) -> Result<String, PlatformError> {
@@ -1813,23 +2003,219 @@ mod tests {
         }
     }
 
-    const UFW_NUMBERED: &str = "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 2222/tcp                   ALLOW IN    Anywhere\n[ 2] 80/tcp                     ALLOW IN    Anywhere\n[ 3] 443/tcp                    ALLOW IN    Anywhere\n[ 4] 2222/tcp (v6)              ALLOW IN    Anywhere (v6)\n[ 5] 80/tcp (v6)                ALLOW IN    Anywhere (v6)\n[ 6] 443/tcp (v6)               ALLOW IN    Anywhere (v6)\n\n";
+    const UFW_VERBOSE_IRIXCLOUD: &str = "\
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere
+80/tcp                     ALLOW IN    Anywhere
+443/tcp                    ALLOW IN    Anywhere
+3478/udp                   ALLOW IN    Anywhere
+3478/tcp                   ALLOW IN    Anywhere
+49160:49200/udp            ALLOW IN    Anywhere
+22/tcp (v6)                ALLOW IN    Anywhere (v6)
+80/tcp (v6)                ALLOW IN    Anywhere (v6)
+443/tcp (v6)               ALLOW IN    Anywhere (v6)
+3478/udp (v6)              ALLOW IN    Anywhere (v6)
+3478/tcp (v6)              ALLOW IN    Anywhere (v6)
+49160:49200/udp (v6)       ALLOW IN    Anywhere (v6)
+";
+
+    const UFW_VERBOSE_MIXED: &str = "\
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+22/tcp (OpenSSH)           ALLOW IN    Anywhere                   # admin
+80,443/tcp (Nginx Full)    ALLOW IN    Anywhere
+3478/udp                   ALLOW IN    Anywhere                   # coturn
+3478/tcp                   ALLOW IN    Anywhere
+2222/tcp                   LIMIT IN    Anywhere                   (log)
+23                         REJECT IN   Anywhere
+8080/tcp                   ALLOW IN    203.0.113.0/24
+Anywhere                   DENY IN     198.51.100.7
+10.0.0.5 5432/tcp          ALLOW IN    10.0.0.0/8
+22/tcp (OpenSSH (v6))      ALLOW IN    Anywhere (v6)              # admin
+80,443/tcp (Nginx Full (v6)) ALLOW IN    Anywhere (v6)
+3478/udp (v6)              ALLOW IN    Anywhere (v6)              # coturn
+3478/tcp (v6)              ALLOW IN    Anywhere (v6)
+2222/tcp (v6)              LIMIT IN    Anywhere (v6)              (log)
+8080/tcp                   ALLOW IN    2001:db8::/32
+2001:db8:85a3::8a2e:370:7334 443/tcp ALLOW IN    2001:0db8:85a3:0000:0000:8a2e:0370:7334
+
+25/tcp                     DENY OUT    Anywhere
+25/tcp (v6)                DENY OUT    Anywhere (v6)
+";
+
+    fn rule(port: &str, protocol: Option<&str>, from: &str) -> FirewallRule {
+        FirewallRule {
+            port: port.into(),
+            protocol: protocol.map(str::to_string),
+            destination: None,
+            from: from.into(),
+            action: RuleAction::Allow,
+            direction: Direction::In,
+            ip: IpVersion::Both,
+            note: None,
+        }
+    }
+
+    fn find<'a>(rules: &'a [FirewallRule], port: &str, from: &str) -> &'a FirewallRule {
+        rules
+            .iter()
+            .find(|r| r.port == port && r.from == from)
+            .unwrap_or_else(|| panic!("no {port} from {from} in {rules:#?}"))
+    }
 
     #[test]
-    fn ufw_rules_are_read_once_each_and_an_inactive_firewall_is_none() {
-        let rules = parse_ufw_status(UFW_NUMBERED).unwrap();
-        assert_eq!(rules.len(), 3);
+    fn the_twelve_ufw_rows_of_a_live_host_are_six_rules_from_anywhere() {
+        let rules = parse_ufw_status(UFW_VERBOSE_IRIXCLOUD).unwrap();
         assert_eq!(
-            rules[0],
-            FirewallRule {
-                port: "2222/tcp".into(),
-                action: "allow".into(),
-                from: "Anywhere".into()
-            }
+            rules,
+            vec![
+                rule("22", Some("tcp"), "Anywhere"),
+                rule("80", Some("tcp"), "Anywhere"),
+                rule("443", Some("tcp"), "Anywhere"),
+                rule("3478", Some("udp"), "Anywhere"),
+                rule("3478", Some("tcp"), "Anywhere"),
+                rule("49160:49200", Some("udp"), "Anywhere"),
+            ]
         );
-        assert_eq!(rules[2].port, "443/tcp");
         assert_eq!(parse_ufw_status("Status: inactive\n"), None);
         assert_eq!(parse_ufw_status("Status: active\n\n"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn deny_reject_limit_outbound_and_single_family_rules_keep_their_action_direction_and_version()
+    {
+        let rules = parse_ufw_status(UFW_VERBOSE_MIXED).unwrap();
+        let outbound = find(&rules, "25", "Anywhere");
+        assert_eq!(
+            (outbound.action, outbound.direction, outbound.ip),
+            (RuleAction::Deny, Direction::Out, IpVersion::Both)
+        );
+        let limited = find(&rules, "2222", "Anywhere");
+        assert_eq!(
+            (limited.action, limited.direction, limited.ip),
+            (RuleAction::Limit, Direction::In, IpVersion::Both)
+        );
+        let rejected = find(&rules, "23", "Anywhere");
+        assert_eq!(
+            (rejected.action, rejected.protocol.as_deref(), rejected.ip),
+            (RuleAction::Reject, None, IpVersion::V4)
+        );
+        let denied = find(&rules, "Anywhere", "198.51.100.7");
+        assert_eq!(
+            (denied.action, denied.protocol.as_deref(), denied.ip),
+            (RuleAction::Deny, None, IpVersion::V4)
+        );
+        let v6_only = find(&rules, "8080", "2001:db8::/32");
+        assert_eq!(
+            (v6_only.action, v6_only.direction, v6_only.ip),
+            (RuleAction::Allow, Direction::In, IpVersion::V6)
+        );
+        let local = find(&rules, "5432", "10.0.0.0/8");
+        assert_eq!(local.destination.as_deref(), Some("10.0.0.5"));
+        assert_eq!(local.ip, IpVersion::V4);
+        assert_eq!(rules.len(), 12, "{rules:#?}");
+    }
+
+    #[test]
+    fn a_long_ipv6_address_and_a_profile_name_are_read_whole() {
+        let rules = parse_ufw_status(UFW_VERBOSE_MIXED).unwrap();
+        let long = find(&rules, "443", "2001:0db8:85a3:0000:0000:8a2e:0370:7334");
+        assert_eq!(
+            long.destination.as_deref(),
+            Some("2001:db8:85a3::8a2e:370:7334")
+        );
+        assert_eq!(long.protocol.as_deref(), Some("tcp"));
+        assert_eq!(long.ip, IpVersion::V6);
+        let ssh = find(&rules, "OpenSSH", "Anywhere");
+        assert_eq!((ssh.protocol.as_deref(), ssh.ip), (None, IpVersion::Both));
+        let web = find(&rules, "Nginx Full", "Anywhere");
+        assert_eq!((web.protocol.as_deref(), web.ip), (None, IpVersion::Both));
+    }
+
+    #[test]
+    fn a_ufw_comment_is_the_rule_note_and_no_comment_is_no_note() {
+        let rules = parse_ufw_status(UFW_VERBOSE_MIXED).unwrap();
+        let coturn = rules
+            .iter()
+            .find(|r| r.port == "3478" && r.protocol.as_deref() == Some("udp"))
+            .unwrap();
+        assert_eq!(coturn.note.as_deref(), Some("coturn"));
+        assert_eq!(
+            find(&rules, "OpenSSH", "Anywhere").note.as_deref(),
+            Some("admin")
+        );
+        assert_eq!(find(&rules, "Nginx Full", "Anywhere").note, None);
+        assert_eq!(find(&rules, "2222", "Anywhere").note, None);
+    }
+
+    #[test]
+    fn two_rules_on_one_port_stay_two_and_halves_from_different_sources_do_not_merge() {
+        let rules = parse_ufw_status(UFW_VERBOSE_MIXED).unwrap();
+        let turn: Vec<_> = rules.iter().filter(|r| r.port == "3478").collect();
+        assert_eq!(turn.len(), 2);
+        assert_eq!(turn[0].protocol.as_deref(), Some("udp"));
+        assert_eq!(turn[1].protocol.as_deref(), Some("tcp"));
+        assert!(turn.iter().all(|r| r.ip == IpVersion::Both));
+        let alt: Vec<_> = rules.iter().filter(|r| r.port == "8080").collect();
+        assert_eq!(alt.len(), 2);
+        assert_eq!(
+            (alt[0].from.as_str(), alt[0].ip),
+            ("203.0.113.0/24", IpVersion::V4)
+        );
+        assert_eq!(
+            (alt[1].from.as_str(), alt[1].ip),
+            ("2001:db8::/32", IpVersion::V6)
+        );
+    }
+
+    #[test]
+    fn a_portless_rule_keeps_the_protocol_ufw_prints_beside_its_source() {
+        let text = "\
+Status: active
+
+To                         Action      From
+--                         ------      ----
+Anywhere                   ALLOW IN    10.0.0.0/8/tcp
+Anywhere                   ALLOW IN    10.0.0.0/8/udp
+";
+        let rules = parse_ufw_status(text).unwrap();
+        assert_eq!(rules.len(), 2, "{rules:#?}");
+        assert_eq!(
+            (rules[0].from.as_str(), rules[0].protocol.as_deref()),
+            ("10.0.0.0/8", Some("tcp"))
+        );
+        assert_eq!(rules[1].protocol.as_deref(), Some("udp"));
+        assert_eq!(rules[0].port, "Anywhere");
+    }
+
+    #[test]
+    fn a_key_in_three_accounts_is_one_key_listing_all_three_root_first() {
+        let text = "\
+==> /home/deploy/.ssh/authorized_keys
+2048 SHA256:VEAxLekSlb9Fr2WW6ePQhWWTXGXdCj5RsYgdBxDvFM4 irixcloud (RSA)
+==> /root/.ssh/authorized_keys
+2048 SHA256:VEAxLekSlb9Fr2WW6ePQhWWTXGXdCj5RsYgdBxDvFM4 irixcloud (RSA)
+256 SHA256:puaulzlf91d/plw7qIdlrGgINNs66sk8c0vTfL1DAIs saeed@laptop (ED25519)
+==> /home/ubuntu/.ssh/authorized_keys
+2048 SHA256:VEAxLekSlb9Fr2WW6ePQhWWTXGXdCj5RsYgdBxDvFM4 irixcloud (RSA)
+";
+        let keys = parse_authorized_keys(text, ROOT_AUTHORIZED_KEYS);
+        assert_eq!(keys.len(), 2, "{keys:#?}");
+        assert_eq!(keys[0].comment, "irixcloud");
+        assert_eq!((keys[0].kind.as_str(), keys[0].bits), ("RSA", 2048));
+        assert_eq!(keys[0].accounts, vec!["root", "deploy", "ubuntu"]);
+        assert_eq!(keys[1].accounts, vec!["root"]);
     }
 
     const F2B_STATUS: &str =
@@ -1929,12 +2315,12 @@ mod tests {
         let public = std::fs::read(file.with_extension("pub")).unwrap();
         std::fs::write(root.join("authorized_keys"), &public).unwrap();
         std::fs::write(alice.join("authorized_keys"), &public).unwrap();
-        let script = authorized_keys_script(
-            &root.join("authorized_keys").to_string_lossy(),
-            &dir.path().join("home").to_string_lossy(),
-        );
+        let root_keys = root.join("authorized_keys").to_string_lossy().to_string();
+        let script = authorized_keys_script(&root_keys, &dir.path().join("home").to_string_lossy());
         let out = exec::run(&[SH, "-c", &script]).unwrap();
-        assert_eq!(parse_key_fingerprints(&out).len(), 2, "{out}");
+        let keys = parse_authorized_keys(&out, &root_keys);
+        assert_eq!(keys.len(), 1, "{out}");
+        assert_eq!(keys[0].accounts, vec!["root", "alice"], "{out}");
     }
 
     #[test]

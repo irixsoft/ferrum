@@ -62,11 +62,52 @@ pub struct DiskUsage {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    Allow,
+    Deny,
+    Reject,
+    Limit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    In,
+    Out,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpVersion {
+    Both,
+    V4,
+    V6,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FirewallRule {
+    /// A port, a `low:high` range, a profile name, or `Anywhere` for a rule that names no port.
     pub port: String,
-    pub action: String,
+    pub protocol: Option<String>,
+    pub destination: Option<String>,
     pub from: String,
+    pub action: RuleAction,
+    pub direction: Direction,
+    pub ip: IpVersion,
+    pub note: Option<String>,
+}
+
+impl FirewallRule {
+    pub fn same_rule(&self, other: &FirewallRule) -> bool {
+        self.port == other.port
+            && self.protocol == other.protocol
+            && self.destination == other.destination
+            && self.from == other.from
+            && self.action == other.action
+            && self.direction == other.direction
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -88,6 +129,8 @@ pub struct KeyFingerprint {
     pub fingerprint: String,
     pub comment: String,
     pub kind: String,
+    /// Every account whose authorized_keys holds the key, root first.
+    pub accounts: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]

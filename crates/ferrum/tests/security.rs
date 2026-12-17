@@ -68,7 +68,8 @@ async fn the_firewall_reads_the_ssh_port_first_and_refuses_a_second_enable() {
     assert_eq!(after["firewall"]["persisted"], false);
     assert_eq!(after["firewall"]["enabled"], true);
     assert_eq!(after["firewall"]["rules"].as_array().unwrap().len(), 3);
-    assert_eq!(after["firewall"]["rules"][0]["port"], "2222/tcp");
+    assert_eq!(after["firewall"]["rules"][0]["port"], "2222");
+    assert_eq!(after["firewall"]["rules"][0]["protocol"], "tcp");
 
     let again = h
         .post_with_cookie("/api/security/firewall", "", &cookie)
