@@ -9,7 +9,7 @@ pub mod unit;
 pub mod vhost;
 
 use crate::detect;
-use crate::manifest::Manifest;
+use crate::manifest::{self, FileKey, FileRecord, Manifest};
 use crate::runtime::{self, Commands, RuntimeKind};
 use crate::state::State;
 use crate::time;
@@ -92,6 +92,8 @@ pub struct App {
     pub cpu_percent: u32,
     pub pause_for_migrations: bool,
     pub follow_repo_file: bool,
+    /// `None` until Ferrum first reads the app's ferrum.toml.
+    pub file_record: Option<FileRecord>,
     pub processes: Vec<Process>,
     pub routes: Vec<Route>,
     pub packages: Vec<String>,
@@ -102,6 +104,10 @@ pub struct App {
 }
 
 impl App {
+    pub fn locked(&self, key: FileKey) -> bool {
+        self.follow_repo_file && self.file_record.as_ref().is_some_and(|r| r.states(key))
+    }
+
     pub fn process(&self, name: &str) -> Option<&Process> {
         self.processes.iter().find(|p| p.name == name)
     }
@@ -162,6 +168,8 @@ pub struct NewApp {
     pub domains: Vec<NewDomain>,
     pub env: Vec<env::EnvVar>,
     pub env_required: Vec<env::EnvRequirement>,
+    #[serde(skip)]
+    pub file_record: Option<FileRecord>,
 }
 
 impl Default for NewApp {
@@ -186,6 +194,7 @@ impl Default for NewApp {
             domains: Vec::new(),
             env: Vec::new(),
             env_required: Vec::new(),
+            file_record: None,
         }
     }
 }
@@ -208,6 +217,9 @@ pub struct AppChanges {
     pub routes: Option<Vec<NewRoute>>,
     pub packages: Option<Vec<String>>,
     pub domains: Option<Vec<NewDomain>>,
+    /// Written only by Ferrum, with the configuration read from the file.
+    #[serde(skip)]
+    pub file_record: Option<Option<FileRecord>>,
 }
 
 pub fn valid_slug(slug: &str) -> bool {
@@ -380,11 +392,12 @@ pub async fn create(state: &State, new: NewApp) -> anyhow::Result<App> {
 
     let budget = new.startup_budget_secs as i64;
     let cpu = new.cpu_percent as i64;
+    let record = record_json(new.file_record.as_ref())?;
     let inserted = sqlx::query!(
         "INSERT INTO apps (id, slug, name, repository, git_ref, tracking, root, runtime, toolchain,
                            runtime_version, install_cmd, build_cmd, migrate_cmd, startup_budget_secs,
-                           cpu_percent, pause_for_migrations, follow_repo_file)
-         VALUES (?, ?, ?, ?, ?, 'releases', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           cpu_percent, pause_for_migrations, follow_repo_file, file_record)
+         VALUES (?, ?, ?, ?, ?, 'releases', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         id,
         new.slug,
         new.name,
@@ -401,6 +414,7 @@ pub async fn create(state: &State, new: NewApp) -> anyhow::Result<App> {
         cpu,
         new.pause_for_migrations,
         new.follow_repo_file,
+        record,
     )
     .execute(&mut *tx)
     .await;
@@ -437,6 +451,10 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
         Some(routes) => routes,
         None => current.routes.iter().map(NewRoute::from).collect(),
     };
+    let record = match changes.file_record {
+        Some(record) => record_json(record.as_ref())?,
+        None => record_json(current.file_record.as_ref())?,
+    };
     let merged = NewApp {
         slug: current.slug.clone(),
         name: changes.name.unwrap_or(current.name),
@@ -463,6 +481,7 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
             .unwrap_or_else(|| current.domains.iter().map(NewDomain::from).collect()),
         env: Vec::new(),
         env_required: Vec::new(),
+        file_record: None,
     };
     let settled = validate(&merged)?;
     refuse_panel_hostname(state, &settled).await?;
@@ -474,7 +493,7 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
         "UPDATE apps SET name = ?, git_ref = ?, root = ?, runtime = ?, toolchain = ?,
                          runtime_version = ?, install_cmd = ?, build_cmd = ?, migrate_cmd = ?,
                          startup_budget_secs = ?, cpu_percent = ?, pause_for_migrations = ?,
-                         follow_repo_file = ?, updated_at = datetime('now')
+                         follow_repo_file = ?, file_record = ?, updated_at = datetime('now')
          WHERE id = ?",
         merged.name,
         merged.git_ref,
@@ -489,6 +508,7 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
         cpu,
         merged.pause_for_migrations,
         merged.follow_repo_file,
+        record,
         current.id,
     )
     .execute(&mut *tx)
@@ -603,10 +623,59 @@ pub async fn apply_manifest(
             processes,
             routes,
             packages,
+            file_record: Some(Some(manifest.record.clone())),
             ..AppChanges::default()
         },
     )
     .await
+}
+
+pub async fn set_file_record(state: &State, id: &str, record: &FileRecord) -> anyhow::Result<()> {
+    let record = record_json(Some(record))?;
+    sqlx::query!("UPDATE apps SET file_record = ? WHERE id = ?", record, id)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
+}
+
+fn record_json(record: Option<&FileRecord>) -> anyhow::Result<Option<String>> {
+    Ok(record.map(serde_json::to_string).transpose()?)
+}
+
+const FILE_RECORDS_FILLED: &str = "file_records_filled";
+
+/// Once per host: every following app without a record gets one from the ferrum.toml in its
+/// current release, `{}` when there is none; an app not following keeps none.
+pub async fn fill_file_records(state: &State, platform: &dyn Platform) -> anyhow::Result<()> {
+    if state.get_setting(FILE_RECORDS_FILLED).await?.is_some() {
+        return Ok(());
+    }
+    for app in list(state).await? {
+        if !app.follow_repo_file || app.file_record.is_some() {
+            continue;
+        }
+        let release = match &app.current_release_id {
+            Some(id) => crate::deploy::releases::by_id(state, id).await?,
+            None => None,
+        };
+        let text = match release {
+            Some(r) => {
+                let work = crate::deploy::steps::work_dir(std::path::Path::new(&r.dir), &app.root);
+                platform.read_file(&work.join(manifest::TOML_NAME))?
+            }
+            None => None,
+        };
+        let record = match text.as_deref().map(manifest::parse_toml) {
+            Some(Ok(toml)) => FileRecord::of(&toml),
+            Some(Err(e)) => {
+                tracing::warn!(app = %app.slug, error = %e, "its ferrum.toml could not be read");
+                continue;
+            }
+            None => FileRecord::default(),
+        };
+        set_file_record(state, &app.id, &record).await?;
+    }
+    state.set_setting(FILE_RECORDS_FILLED, "1").await
 }
 
 pub async fn set_git_ref(state: &State, id: &str, git_ref: &str) -> anyhow::Result<()> {
@@ -676,7 +745,7 @@ pub async fn list(state: &State) -> anyhow::Result<Vec<App>> {
                   runtime_version AS "runtime_version!", install_cmd, build_cmd, migrate_cmd,
                   startup_budget_secs AS "startup_budget_secs!", cpu_percent AS "cpu_percent!",
                   pause_for_migrations AS "pause_for_migrations!: bool",
-                  follow_repo_file AS "follow_repo_file!: bool", current_release_id,
+                  follow_repo_file AS "follow_repo_file!: bool", file_record, current_release_id,
                   created_at AS "created_at!", updated_at AS "updated_at!"
            FROM apps ORDER BY name, slug"#
     )
@@ -689,6 +758,11 @@ pub async fn list(state: &State) -> anyhow::Result<Vec<App>> {
         let routes = routes_of(state, &r.id).await?;
         let packages = packages_of(state, &r.id).await?;
         let domains = domains::of(state, &r.id).await?;
+        let file_record = r
+            .file_record
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
         apps.push(App {
             id: r.id,
             slug: r.slug,
@@ -708,6 +782,7 @@ pub async fn list(state: &State) -> anyhow::Result<Vec<App>> {
             cpu_percent: r.cpu_percent as u32,
             pause_for_migrations: r.pause_for_migrations,
             follow_repo_file: r.follow_repo_file,
+            file_record,
             processes,
             routes,
             packages,
@@ -897,6 +972,7 @@ pub(crate) mod tests {
             cpu_percent: 100,
             pause_for_migrations: true,
             follow_repo_file: false,
+            file_record: None,
             processes: vec![process(WEB, 20000)],
             routes: vec![route("/", WEB, false)],
             packages: Vec::new(),
@@ -1431,6 +1507,106 @@ pub(crate) mod tests {
             .map(|e| e.key.as_str())
             .collect();
         assert_eq!(unset, ["SMTP_HOST"]);
+    }
+
+    fn bun_record() -> FileRecord {
+        FileRecord {
+            runtime: Some(RuntimeKind::Bun),
+            ..FileRecord::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_off_keeps_the_record_and_follow_on_locks_from_it_again() {
+        let (_d, state) = state().await;
+        let mut new = new_app("ledger", &[("/", "main", false)]);
+        new.follow_repo_file = true;
+        new.file_record = Some(bun_record());
+        let app = create(&state, new).await.unwrap();
+        assert!(app.locked(FileKey::Runtime));
+        assert!(!app.locked(FileKey::Version));
+
+        let follow = |on: bool| AppChanges {
+            follow_repo_file: Some(on),
+            ..AppChanges::default()
+        };
+        let off = update(&state, "ledger", follow(false)).await.unwrap();
+        assert_eq!(off.file_record, Some(bun_record()));
+        assert_eq!(off.runtime, app.runtime);
+        assert!(FileKey::ALL.into_iter().all(|k| !off.locked(k)));
+
+        let on = update(&state, "ledger", follow(true)).await.unwrap();
+        assert_eq!(on.file_record, Some(bun_record()));
+        assert!(on.locked(FileKey::Runtime));
+    }
+
+    #[tokio::test]
+    async fn an_app_without_a_record_locks_nothing_while_following() {
+        let (_d, state) = state().await;
+        let mut new = new_app("ledger", &[("/", "main", false)]);
+        new.follow_repo_file = true;
+        let app = create(&state, new).await.unwrap();
+        assert_eq!(app.file_record, None);
+        assert!(FileKey::ALL.into_iter().all(|k| !app.locked(k)));
+    }
+
+    #[tokio::test]
+    async fn the_first_start_records_each_following_app_s_file_once() {
+        let (_d, state) = state().await;
+        let p = ferrum_platform::FakePlatform::new();
+        for (slug, follows, root) in [
+            ("with-file", true, "apps/web"),
+            ("without-file", true, ""),
+            ("not-following", false, ""),
+        ] {
+            let mut new = new_app(slug, &[("/", "main", false)]);
+            new.follow_repo_file = follows;
+            new.root = root.into();
+            let app = create(&state, new).await.unwrap();
+            let dir = format!("/var/lib/ferrum/apps/{slug}/releases/r1");
+            let release = crate::deploy::releases::record(
+                &state,
+                &app,
+                std::path::Path::new(&dir),
+                "v1",
+                "abc1234",
+                None,
+            )
+            .await
+            .unwrap();
+            crate::deploy::releases::set_current(&state, &app.id, Some(&release.id))
+                .await
+                .unwrap();
+        }
+        for (path, text) in [
+            (
+                "with-file/releases/r1/apps/web/ferrum.toml",
+                "runtime = \"bun\"\n",
+            ),
+            ("with-file/releases/r1/ferrum.toml", "runtime = \"node\"\n"),
+            (
+                "not-following/releases/r1/ferrum.toml",
+                "runtime = \"bun\"\n",
+            ),
+        ] {
+            let path = std::path::Path::new("/var/lib/ferrum/apps").join(path);
+            p.write_file(&path, text, 0o644).unwrap();
+        }
+
+        fill_file_records(&state, &p).await.unwrap();
+        let record = |slug: &'static str| {
+            let state = state.clone();
+            async move { by_slug(&state, slug).await.unwrap().unwrap().file_record }
+        };
+        assert_eq!(record("with-file").await, Some(bun_record()));
+        assert_eq!(record("without-file").await, Some(FileRecord::default()));
+        assert_eq!(record("not-following").await, None);
+
+        let mut late = new_app("late", &[("/", "main", false)]);
+        late.follow_repo_file = true;
+        create(&state, late).await.unwrap();
+        fill_file_records(&state, &p).await.unwrap();
+        assert_eq!(record("late").await, None, "a second start fills nothing");
     }
 
     #[tokio::test]

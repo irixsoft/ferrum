@@ -438,13 +438,11 @@ mod tests {
         let ctx = ctx(&state, &p);
         let (outcome, d) = deploy(&ctx, &app, "abc1234").await;
         assert_eq!(outcome, Outcome::Failed);
-        assert!(
-            d.failure_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("asks for bun 1.2.3, which is not installed"),
-            "{:?}",
-            d.failure_reason
+        assert_eq!(
+            d.failure_reason.as_deref(),
+            Some(
+                "ferrum.toml asks for Bun 1.2.3, which is not installed. Install it from System → Runtimes, then deploy again."
+            )
         );
 
         sqlx::query("INSERT INTO toolchains (kind, version, path, size_bytes) VALUES ('bun', '1.2.3', '/x', 1)")
