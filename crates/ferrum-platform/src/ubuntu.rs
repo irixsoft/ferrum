@@ -345,6 +345,40 @@ pub fn parse_ufw_status(text: &str) -> Option<Vec<FirewallRule>> {
     Some(rules)
 }
 
+fn ufw_add_argv(rule: &FirewallRule) -> Vec<&str> {
+    let action = match rule.action {
+        RuleAction::Allow => "allow",
+        RuleAction::Deny => "deny",
+        RuleAction::Reject => "reject",
+        RuleAction::Limit => "limit",
+    };
+    let direction = match rule.direction {
+        Direction::In => "in",
+        Direction::Out => "out",
+    };
+    let from = if rule.from == UFW_ANYWHERE {
+        "any"
+    } else {
+        &rule.from
+    };
+    let mut argv = vec!["ufw", action, direction];
+    if let Some(protocol) = &rule.protocol {
+        argv.extend(["proto", protocol]);
+    }
+    argv.extend([
+        "from",
+        from,
+        "to",
+        rule.destination.as_deref().unwrap_or("any"),
+        "port",
+        &rule.port,
+    ]);
+    if let Some(note) = &rule.note {
+        argv.extend(["comment", note]);
+    }
+    argv
+}
+
 fn ufw_action(word: &str) -> Option<RuleAction> {
     match word {
         "ALLOW" => Some(RuleAction::Allow),
@@ -1426,6 +1460,10 @@ impl Platform for Ubuntu {
         Ok(())
     }
 
+    fn ufw_add(&self, rule: &FirewallRule) -> Result<(), PlatformError> {
+        exec::run(&ufw_add_argv(rule)).map(|_| ())
+    }
+
     fn ufw_enable(&self) -> Result<(), PlatformError> {
         exec::run(&["ufw", "--force", "enable"]).map(|_| ())
     }
@@ -2197,6 +2235,50 @@ Anywhere                   ALLOW IN    10.0.0.0/8/udp
         );
         assert_eq!(rules[1].protocol.as_deref(), Some("udp"));
         assert_eq!(rules[0].port, "Anywhere");
+    }
+
+    #[test]
+    fn a_rule_is_added_in_ufws_full_syntax_from_any_or_its_source_with_its_note() {
+        let rule = FirewallRule {
+            port: "3478".into(),
+            protocol: Some("udp".into()),
+            destination: None,
+            from: "Anywhere".into(),
+            action: RuleAction::Allow,
+            direction: Direction::In,
+            ip: IpVersion::Both,
+            note: Some("coturn".into()),
+        };
+        assert_eq!(
+            ufw_add_argv(&rule),
+            [
+                "ufw", "allow", "in", "proto", "udp", "from", "any", "to", "any", "port", "3478",
+                "comment", "coturn"
+            ]
+        );
+        let scoped = FirewallRule {
+            port: "49160:49200".into(),
+            from: "203.0.113.0/24".into(),
+            ip: IpVersion::V4,
+            note: None,
+            ..rule
+        };
+        assert_eq!(
+            ufw_add_argv(&scoped),
+            [
+                "ufw",
+                "allow",
+                "in",
+                "proto",
+                "udp",
+                "from",
+                "203.0.113.0/24",
+                "to",
+                "any",
+                "port",
+                "49160:49200"
+            ]
+        );
     }
 
     #[test]

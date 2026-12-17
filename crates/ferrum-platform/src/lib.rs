@@ -311,6 +311,8 @@ pub trait Platform: Send + Sync {
     fn ufw_status(&self) -> Result<Option<Vec<FirewallRule>>, PlatformError>;
     /// Default deny in, allow out, then one `allow` per rule in the order given, then enable.
     fn ufw_apply(&self, allow: &[&str]) -> Result<(), PlatformError>;
+    /// One ufw call, the note as its comment; ufw takes the IP families from the source, not `ip`.
+    fn ufw_add(&self, rule: &FirewallRule) -> Result<(), PlatformError>;
     fn ufw_enable(&self) -> Result<(), PlatformError>;
     fn iptables_restore(&self, rules: &str) -> Result<(), PlatformError>;
     fn iptables_flush(&self) -> Result<(), PlatformError>;

@@ -16,6 +16,7 @@ import type {
   Detected,
   Enrolled,
   EnvChange,
+  Firewall,
   GithubHandoff,
   GithubRepo,
   GithubStatus,
@@ -30,6 +31,7 @@ import type {
   NewApp,
   LabelChanges,
   NewDatabase,
+  NewFirewallRule,
   NewRole,
   NginxFiles,
   PackageRemoval,
@@ -657,6 +659,19 @@ export function useHideChecklist() {
 export const useEnableFirewall = () => hardening("firewall");
 export const useEnableFail2ban = () => hardening("fail2ban");
 export const useEnableUpdates = () => hardening("updates");
+
+/** The answer is the re-read rule list; a refusal re-reads it too. */
+export function useAddFirewallRule() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (rule: NewFirewallRule) => request<Firewall>("/security/firewall/rules", body(rule)),
+    onSuccess: (firewall) => {
+      client.setQueryData<Security>(keys.security, (s) => (s ? { ...s, firewall } : s));
+      return client.invalidateQueries({ queryKey: keys.host });
+    },
+    onError: () => client.invalidateQueries({ queryKey: keys.security }),
+  });
+}
 
 export function useUnban() {
   return useInvalidating([keys.security, keys.host], (ip: string) =>
