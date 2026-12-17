@@ -324,8 +324,7 @@ pub fn tail_lines<R: Read + Seek>(mut file: R, lines: usize) -> Result<Vec<Strin
     Ok(out)
 }
 
-/// `ufw status verbose` rows, split at the action word since a long address overruns its column;
-/// each rule's `(v6)` half is merged into its IPv4 half. Routed (`FWD`) rules are not read.
+/// Cells are split at the action word, never by width: a long address overruns its column.
 pub fn parse_ufw_status(text: &str) -> Option<Vec<FirewallRule>> {
     if text.lines().any(|l| l.trim() == UFW_INACTIVE) {
         return None;
@@ -381,8 +380,11 @@ fn parse_ufw_row(line: &str) -> Option<FirewallRule> {
     let to = UfwTarget::parse(&words[..at].join(" "));
     let source = source.join(" ");
     let mut from = source.replace(" (v6)", "");
+    let mut from_protocol = None;
     if !from.contains(' ') && !is_port_spec(&from) {
-        from = split_protocol(&from).0.to_string();
+        let (address, protocol) = split_protocol(&from);
+        from_protocol = protocol.map(str::to_string);
+        from = address.to_string();
     }
     let v6 = to.v6
         || source.contains("(v6)")
@@ -391,7 +393,7 @@ fn parse_ufw_row(line: &str) -> Option<FirewallRule> {
     let destination = to.destination();
     Some(FirewallRule {
         port: to.port,
-        protocol: to.protocol,
+        protocol: to.protocol.or(from_protocol),
         destination,
         from,
         action,
@@ -571,8 +573,7 @@ pub fn parse_key_fingerprints(text: &str) -> Vec<KeyFingerprint> {
         .collect()
 }
 
-/// Each file's `ssh-keygen -lf` lines follow a `==> <path>` line; a key comes back once with
-/// every account that holds it.
+/// Each file's `ssh-keygen -lf` lines follow a `==> <path>` line naming it.
 pub fn parse_authorized_keys(text: &str, root_keys: &str) -> Vec<KeyFingerprint> {
     let mut keys: Vec<KeyFingerprint> = Vec::new();
     let mut account: Option<String> = None;
@@ -2176,6 +2177,26 @@ Anywhere                   DENY IN     198.51.100.7
             (alt[1].from.as_str(), alt[1].ip),
             ("2001:db8::/32", IpVersion::V6)
         );
+    }
+
+    #[test]
+    fn a_portless_rule_keeps_the_protocol_ufw_prints_beside_its_source() {
+        let text = "\
+Status: active
+
+To                         Action      From
+--                         ------      ----
+Anywhere                   ALLOW IN    10.0.0.0/8/tcp
+Anywhere                   ALLOW IN    10.0.0.0/8/udp
+";
+        let rules = parse_ufw_status(text).unwrap();
+        assert_eq!(rules.len(), 2, "{rules:#?}");
+        assert_eq!(
+            (rules[0].from.as_str(), rules[0].protocol.as_deref()),
+            ("10.0.0.0/8", Some("tcp"))
+        );
+        assert_eq!(rules[1].protocol.as_deref(), Some("udp"));
+        assert_eq!(rules[0].port, "Anywhere");
     }
 
     #[test]
