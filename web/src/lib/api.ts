@@ -17,6 +17,7 @@ import type {
   Enrolled,
   EnvChange,
   Firewall,
+  FirewallRule,
   GithubHandoff,
   GithubRepo,
   GithubStatus,
@@ -661,10 +662,10 @@ export const useEnableFail2ban = () => hardening("fail2ban");
 export const useEnableUpdates = () => hardening("updates");
 
 /** The answer is the re-read rule list; a refusal re-reads it too. */
-export function useAddFirewallRule() {
+function useFirewallWrite<T>(send: (input: T) => Promise<Firewall>) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (rule: NewFirewallRule) => request<Firewall>("/security/firewall/rules", body(rule)),
+    mutationFn: send,
     onSuccess: (firewall) => {
       client.setQueryData<Security>(keys.security, (s) => (s ? { ...s, firewall } : s));
       return client.invalidateQueries({ queryKey: keys.host });
@@ -672,6 +673,14 @@ export function useAddFirewallRule() {
     onError: () => client.invalidateQueries({ queryKey: keys.security }),
   });
 }
+
+export const useAddFirewallRule = () =>
+  useFirewallWrite((rule: NewFirewallRule) => request<Firewall>("/security/firewall/rules", body(rule)));
+
+export const useRemoveFirewallRule = () =>
+  useFirewallWrite((rule: FirewallRule) =>
+    request<Firewall>("/security/firewall/rules", body(rule, "DELETE")),
+  );
 
 export function useUnban() {
   return useInvalidating([keys.security, keys.host], (ip: string) =>

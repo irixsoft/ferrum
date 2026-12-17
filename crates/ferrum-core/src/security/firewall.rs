@@ -1,4 +1,4 @@
-use super::{Firewall, SecurityError, persisted, sshd_or_default};
+use super::{Firewall, RuleView, SecurityError, persisted, sshd_or_default};
 use ferrum_platform::ubuntu::{
     NETFILTER_PERSISTENT_UNIT, RULES_V4, RULES_V6, UFW_BEFORE_RULES, UFW_BEFORE6_RULES,
 };
@@ -44,8 +44,41 @@ pub fn status(platform: &dyn Platform, sshd: Sshd) -> anyhow::Result<Firewall> {
         enabled: rules.is_some(),
         ssh_port: sshd.port,
         persisted: rules.is_none() && platform.file_exists(Path::new(RULES_V4)),
-        rules: rules.unwrap_or_default(),
+        rules: rules
+            .unwrap_or_default()
+            .into_iter()
+            .map(|rule| RuleView {
+                protected: protected(platform, &rule, sshd.port),
+                rule,
+            })
+            .collect(),
     })
+}
+
+/// An inbound allow from Anywhere that keeps SSH, 80 or 443 open, by port or by ufw profile.
+fn protected(platform: &dyn Platform, rule: &FirewallRule, ssh_port: u16) -> bool {
+    if rule.action != RuleAction::Allow || rule.direction != Direction::In || rule.from != ANYWHERE
+    {
+        return false;
+    }
+    let kept = [ssh_port, 80, 443];
+    let opens = |ports: &str, protocol: Option<&str>| {
+        matches!(protocol, None | Some("tcp"))
+            && ports
+                .split(',')
+                .any(|p| p.parse::<u16>().is_ok_and(|n| kept.contains(&n)))
+    };
+    if rule.port == ANYWHERE || rule.port.starts_with(|c: char| c.is_ascii_digit()) {
+        return opens(&rule.port, rule.protocol.as_deref());
+    }
+    platform
+        .ufw_app_ports(&rule.port)
+        .unwrap_or_default()
+        .iter()
+        .any(|entry| match entry.split_once('/') {
+            Some((ports, protocol)) => opens(ports, Some(protocol)),
+            None => opens(entry, None),
+        })
 }
 
 /// The SSH port is read from the running sshd first, every time; enabling with it closed
@@ -70,10 +103,33 @@ pub fn enable(platform: &dyn Platform) -> anyhow::Result<()> {
         platform.ip6tables_flush()?;
     }
     platform.ufw_enable()?;
-    if persisted.any() {
+    if persisted.any()
+        && !platform
+            .installed_packages(&[NETFILTER_PERSISTENT_UNIT])?
+            .is_empty()
+    {
         platform.service(ServiceAction::DisableNow, NETFILTER_PERSISTENT_UNIT)?;
     }
     Ok(())
+}
+
+/// Removes the rule as ufw holds it, both halves together. A rule already gone counts as removed.
+pub fn remove(platform: &dyn Platform, rule: &FirewallRule) -> anyhow::Result<Firewall> {
+    let _write = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = platform.ufw_status()?.ok_or(SecurityError::FirewallOff)?;
+    let sshd = platform.sshd_effective()?;
+    if let Some(held) = held.iter().find(|h| h.same_rule(rule)) {
+        if protected(platform, held, sshd.port) {
+            return Err(SecurityError::Protected.into());
+        }
+        if let Err(e) = platform.ufw_delete(held) {
+            let still = platform.ufw_status()?.unwrap_or_default();
+            if still.iter().any(|h| h.same_rule(rule)) {
+                return Err(refused(e).into());
+            }
+        }
+    }
+    status(platform, sshd)
 }
 
 /// Adds the inbound allow rules ufw does not already hold, and answers with the list re-read.
@@ -118,6 +174,7 @@ fn wanted(input: &NewRule) -> Result<Vec<FirewallRule>, SecurityError> {
             direction: Direction::In,
             ip,
             note: note.clone(),
+            log: None,
         })
         .collect())
 }
@@ -259,8 +316,8 @@ mod tests {
         assert_eq!(after.rules.len(), 3);
         assert_eq!(
             (
-                after.rules[0].port.as_str(),
-                after.rules[0].protocol.as_deref()
+                after.rules[0].rule.port.as_str(),
+                after.rules[0].rule.protocol.as_deref()
             ),
             ("2222", Some("tcp"))
         );
@@ -278,6 +335,7 @@ mod tests {
         let own = "*filter\n-A INPUT -p tcp --dport 22 -j ACCEPT\n-A INPUT -j REJECT\nCOMMIT\n";
         p.write_file(Path::new(RULES_V4), own, 0o644).unwrap();
         p.write_file(Path::new(RULES_V6), own, 0o644).unwrap();
+        p.answer_installed(&[NETFILTER_PERSISTENT_UNIT]);
         p.write_file(Path::new(UFW_BEFORE_RULES), BEFORE_RULES, 0o640)
             .unwrap();
         p.write_file(Path::new(UFW_BEFORE6_RULES), BEFORE6_RULES, 0o640)
@@ -357,6 +415,7 @@ mod tests {
             0o644,
         )
         .unwrap();
+        p.answer_installed(&[NETFILTER_PERSISTENT_UNIT]);
         enable(&p).unwrap();
         assert!(p.calls_matching("iptables_restore").is_empty());
         assert_eq!(p.calls_matching("ip6tables_restore").len(), 1);
@@ -404,7 +463,7 @@ mod tests {
         firewall
             .rules
             .iter()
-            .map(|r| {
+            .map(|RuleView { rule: r, .. }| {
                 format!(
                     "{}/{} from {} {:?} {}",
                     r.port,
@@ -570,6 +629,195 @@ mod tests {
             ["ufw_add 3478/tcp from Anywhere"]
         );
         assert_eq!(p.ufw_status().unwrap(), Some(Vec::new()));
+    }
+
+    fn held(port: &str, protocol: Option<&str>, from: &str) -> FirewallRule {
+        FirewallRule {
+            port: port.into(),
+            protocol: protocol.map(str::to_string),
+            destination: None,
+            from: from.into(),
+            action: RuleAction::Allow,
+            direction: Direction::In,
+            ip: if from == ANYWHERE {
+                IpVersion::Both
+            } else {
+                IpVersion::V4
+            },
+            note: None,
+            log: None,
+        }
+    }
+
+    fn holding(rules: Vec<FirewallRule>) -> FakePlatform {
+        let p = FakePlatform::new();
+        p.set_ufw(Some(rules));
+        p
+    }
+
+    fn protection(p: &FakePlatform) -> Vec<(String, bool)> {
+        status(p, p.sshd_effective().unwrap())
+            .unwrap()
+            .rules
+            .iter()
+            .map(|r| (shown_rule(&r.rule), r.protected))
+            .collect()
+    }
+
+    fn shown_rule(r: &FirewallRule) -> String {
+        let port = match &r.protocol {
+            Some(protocol) => format!("{}/{protocol}", r.port),
+            None => r.port.clone(),
+        };
+        format!("{:?} {:?} {port} from {}", r.action, r.direction, r.from)
+    }
+
+    #[test]
+    fn ssh_80_443_and_the_openssh_profile_from_anywhere_are_protected() {
+        let p = holding(vec![
+            held("22", Some("tcp"), ANYWHERE),
+            held("80", Some("tcp"), ANYWHERE),
+            held("443", None, ANYWHERE),
+            held("OpenSSH", None, ANYWHERE),
+            held("Nginx Full", None, ANYWHERE),
+            held("3478", Some("udp"), ANYWHERE),
+        ]);
+        assert_eq!(
+            protection(&p),
+            [
+                ("Allow In 22/tcp from Anywhere".into(), true),
+                ("Allow In 80/tcp from Anywhere".into(), true),
+                ("Allow In 443 from Anywhere".into(), true),
+                ("Allow In OpenSSH from Anywhere".into(), true),
+                ("Allow In Nginx Full from Anywhere".into(), true),
+                ("Allow In 3478/udp from Anywhere".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_udp_rule_a_scoped_source_a_deny_and_an_outbound_rule_on_the_ssh_port_are_not_protected() {
+        let deny = FirewallRule {
+            action: RuleAction::Deny,
+            ..held("22", Some("tcp"), ANYWHERE)
+        };
+        let out = FirewallRule {
+            direction: Direction::Out,
+            ..held("22", Some("tcp"), ANYWHERE)
+        };
+        let p = holding(vec![
+            held("22", Some("udp"), ANYWHERE),
+            held("22", Some("tcp"), "203.0.113.0/24"),
+            deny,
+            out,
+        ]);
+        assert!(
+            protection(&p).iter().all(|(_, kept)| !kept),
+            "{:?}",
+            protection(&p)
+        );
+    }
+
+    #[test]
+    fn protection_follows_the_port_sshd_reports() {
+        let p = holding(vec![
+            held("2222", Some("tcp"), ANYWHERE),
+            held("22", Some("tcp"), ANYWHERE),
+        ]);
+        p.set_sshd(Sshd {
+            port: 2222,
+            password_auth: true,
+        });
+        assert_eq!(
+            protection(&p),
+            [
+                ("Allow In 2222/tcp from Anywhere".into(), true),
+                ("Allow In 22/tcp from Anywhere".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn removing_a_rule_held_for_both_families_takes_both_halves_and_leaves_its_sibling() {
+        let p = holding(vec![
+            held("3478", Some("udp"), ANYWHERE),
+            held("3478", Some("tcp"), ANYWHERE),
+        ]);
+        let firewall = remove(&p, &held("3478", Some("udp"), ANYWHERE)).unwrap();
+        assert_eq!(
+            p.calls_matching("ufw_delete"),
+            ["ufw_delete 3478/udp from Anywhere"]
+        );
+        assert_eq!(shown(&firewall), ["3478/tcp from Anywhere Both -"]);
+    }
+
+    #[test]
+    fn removing_a_rule_that_is_already_gone_succeeds_with_the_list() {
+        let p = holding(vec![held("3478", Some("tcp"), ANYWHERE)]);
+        let firewall = remove(&p, &held("3478", Some("udp"), ANYWHERE)).unwrap();
+        assert_eq!(shown(&firewall), ["3478/tcp from Anywhere Both -"]);
+        assert!(p.calls_matching("ufw_delete").is_empty());
+    }
+
+    #[test]
+    fn a_protected_rule_is_refused_removal_and_ufw_is_not_called() {
+        let p = holding(vec![held("22", Some("tcp"), ANYWHERE)]);
+        let kept = remove(&p, &held("22", Some("tcp"), ANYWHERE)).unwrap_err();
+        assert_eq!(
+            refusal(kept),
+            "That rule is Protected and cannot be removed."
+        );
+        assert!(p.calls_matching("ufw_delete").is_empty());
+        assert_eq!(p.ufw_status().unwrap().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_hand_added_deny_from_one_address_is_removed() {
+        let deny = FirewallRule {
+            port: ANYWHERE.into(),
+            action: RuleAction::Deny,
+            ..held("", None, "198.51.100.7")
+        };
+        let p = holding(vec![held("22", Some("tcp"), ANYWHERE), deny.clone()]);
+        let firewall = remove(&p, &deny).unwrap();
+        assert_eq!(
+            p.calls_matching("ufw_delete"),
+            ["ufw_delete Anywhere from 198.51.100.7"]
+        );
+        assert_eq!(shown(&firewall), ["22/tcp from Anywhere Both -"]);
+    }
+
+    #[test]
+    fn a_removal_while_the_firewall_is_off_is_refused() {
+        let p = FakePlatform::new();
+        let off = remove(&p, &held("3478", Some("udp"), ANYWHERE)).unwrap_err();
+        assert_eq!(refusal(off), "The firewall is off; turn it on first.");
+        assert!(p.calls_matching("ufw_delete").is_empty());
+    }
+
+    #[test]
+    fn a_refused_removal_says_what_ufw_said_and_reads_the_rules_again() {
+        let p = holding(vec![held("3478", Some("udp"), ANYWHERE)]);
+        p.fail_next("ufw_delete 3478/udp");
+        let refused = remove(&p, &held("3478", Some("udp"), ANYWHERE)).unwrap_err();
+        assert_eq!(refusal(refused), "The host refused: scripted failure");
+        let calls = p.calls();
+        assert!(
+            position(&calls, "ufw_delete") < position(&calls, "ufw_status"),
+            "{calls:#?}"
+        );
+    }
+
+    #[test]
+    fn the_firewall_turns_on_where_installing_ufw_removed_netfilter_persistent() {
+        let p = FakePlatform::new();
+        p.write_file(Path::new(RULES_V4), "*filter\nCOMMIT\n", 0o644)
+            .unwrap();
+        p.fail_next("service disable-now netfilter-persistent");
+        enable(&p).unwrap();
+        assert_eq!(p.calls_matching("ufw_enable").len(), 1);
+        assert!(p.calls_matching("service disable-now").is_empty());
+        assert!(status(&p, p.sshd_effective().unwrap()).unwrap().enabled);
     }
 
     #[test]
