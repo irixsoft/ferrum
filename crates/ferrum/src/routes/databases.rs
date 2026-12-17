@@ -410,10 +410,11 @@ async fn receive(app: &AppState, name: &str, staged: &Staged, body: Body) -> Api
 
 async fn remove(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(name): Path<String>,
     Json(body): Json<Named>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     if body.name.trim() != name {
         return Err(ApiError::bad_request(
             "Type the database's name exactly to delete it.",
@@ -486,9 +487,10 @@ async fn create_role(
 
 async fn remove_role(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path((name, role)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let db = database(&app, &name).await?;
     postgres::roles::remove(&app.db, app.platform.as_ref(), &db, &role)
         .await

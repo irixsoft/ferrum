@@ -167,9 +167,10 @@ fn github_error(e: anyhow::Error) -> ApiError {
 
 async fn cancel(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let found = find_deploy(&app, &id).await?;
     if found.state != Some(deploy::DeployState::Queued) {
         return Err(ApiError::conflict(
@@ -208,9 +209,10 @@ async fn rollback(
 
 async fn restore(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let snapshot = snapshots::by_id(&app.db, &id)
         .await?
         .ok_or_else(|| ApiError::not_found("No such snapshot."))?;

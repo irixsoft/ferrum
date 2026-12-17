@@ -52,9 +52,10 @@ struct Callback {
 /// The body is optional: the personal App needs nothing, an organisation names itself.
 async fn connect(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     body: Bytes,
 ) -> ApiResult<Json<Handoff>> {
+    caller.person()?;
     let wanted: Connect = if body.trim_ascii().is_empty() {
         Connect::default()
     } else {
@@ -165,9 +166,10 @@ pub(crate) fn reachable(e: anyhow::Error) -> ApiError {
 
 async fn remove(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(app_id): Path<i64>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     if !github::disconnect(&app.db, app_id).await? {
         return Err(ApiError::not_found("No such connection."));
     }

@@ -90,8 +90,9 @@ async fn accepted(app: &AppState) -> ApiResult<(StatusCode, Json<View>)> {
 
 async fn enable_firewall(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
 ) -> ApiResult<(StatusCode, Json<View>)> {
+    caller.person()?;
     let enabled = app
         .platform
         .ufw_status()
@@ -110,8 +111,9 @@ async fn enable_firewall(
 
 async fn enable_fail2ban(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
 ) -> ApiResult<(StatusCode, Json<View>)> {
+    caller.person()?;
     let allowlist = bans::allowlist(&app.db).await?;
     let platform = app.platform.clone();
     start(&app, Job::Fail2ban, "fail2ban", move || {
@@ -122,8 +124,9 @@ async fn enable_fail2ban(
 
 async fn enable_updates(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
 ) -> ApiResult<(StatusCode, Json<View>)> {
+    caller.person()?;
     let platform = app.platform.clone();
     start(&app, Job::Updates, "Security updates", move || {
         updates::enable(platform.as_ref())
@@ -133,9 +136,10 @@ async fn enable_updates(
 
 async fn unban(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(ip): Path<String>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     bans::unban(app.platform.as_ref(), &ip).map_err(security_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -147,9 +151,10 @@ struct Address {
 
 async fn allowlist(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Json(body): Json<Address>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     bans::allow(&app.db, app.platform.as_ref(), &body.ip)
         .await
         .map_err(security_error)?;
@@ -164,9 +169,10 @@ struct Confirmation {
 /// Typing the hostname is the confirmation; the keys are checked after, by the core.
 async fn disable_passwords(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Json(body): Json<Confirmation>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let hostname = setup::hostname(&app.db).await?.unwrap_or_default();
     if body.name.trim() != hostname {
         return Err(ApiError::bad_request(format!(
