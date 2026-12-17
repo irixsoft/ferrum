@@ -2,6 +2,7 @@ use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::{AppState, Install, JobStatus};
 use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Request, State as Extract};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get};
@@ -410,10 +411,12 @@ async fn receive(app: &AppState, name: &str, staged: &Staged, body: Body) -> Api
 
 async fn remove(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(name): Path<String>,
-    Json(body): Json<Named>,
+    body: Result<Json<Named>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
+    let Json(body) = body?;
     if body.name.trim() != name {
         return Err(ApiError::bad_request(
             "Type the database's name exactly to delete it.",
@@ -486,9 +489,10 @@ async fn create_role(
 
 async fn remove_role(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path((name, role)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let db = database(&app, &name).await?;
     postgres::roles::remove(&app.db, app.platform.as_ref(), &db, &role)
         .await

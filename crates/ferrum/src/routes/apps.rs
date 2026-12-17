@@ -1,6 +1,7 @@
 use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::AppState;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State as Extract};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get};
@@ -307,9 +308,10 @@ async fn change_domain(
 
 async fn remove_domain(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path((slug, domain)): Path<(String, String)>,
 ) -> ApiResult<Json<App>> {
+    caller.person()?;
     let found = find(&app, &slug).await?;
     let list = domains::remove(&found.domains, &domain).map_err(|e| app_error(e.into()))?;
     Ok(Json(apply_domains(&app, &slug, list).await?))
@@ -426,9 +428,10 @@ async fn set_labels(
 
 async fn unlink_database(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path((slug, name)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let found = find(&app, &slug).await?;
     let done = postgres::unlink(&app.db, &found.id, &name)
         .await
@@ -470,9 +473,10 @@ async fn request_redis(
 
 async fn release_redis(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(slug): Path<String>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let found = find(&app, &slug).await?;
     if !redis::release(&app.db, app.platform.as_ref(), &found).await? {
         return Err(ApiError::not_found(format!(
@@ -553,10 +557,12 @@ pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> Ap
 
 async fn remove(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(slug): Path<String>,
-    Json(body): Json<Deletion>,
+    body: Result<Json<Deletion>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
+    let Json(body) = body?;
     let found = find(&app, &slug).await?;
     if body.name.trim() != found.name {
         return Err(ApiError::bad_request(
