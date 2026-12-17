@@ -366,7 +366,7 @@ function Tokens() {
           </ul>
         </CardBody>
         <CardFoot>
-          <span>A read-only token sees only the read tools over MCP.</span>
+          <span>A token can deploy and change apps. Deleting, and the server's security, need you signed in.</span>
         </CardFoot>
       </Card>
       <ConnectAgent token={secret} />
