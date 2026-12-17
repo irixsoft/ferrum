@@ -116,7 +116,10 @@ pub async fn prune(state: &State) -> anyhow::Result<u64> {
     let done = sqlx::query!("DELETE FROM metrics WHERE at < ?", cutoff)
         .execute(&state.pool)
         .await?;
-    Ok(done.rows_affected())
+    let readings = sqlx::query!("DELETE FROM connection_readings WHERE at < ?", cutoff)
+        .execute(&state.pool)
+        .await?;
+    Ok(done.rows_affected() + readings.rows_affected())
 }
 
 #[cfg(test)]
