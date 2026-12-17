@@ -2,6 +2,7 @@ use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::{AppState, Install, JobStatus};
 use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Request, State as Extract};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get};
@@ -412,9 +413,10 @@ async fn remove(
     Extract(app): Extract<AppState>,
     caller: Caller,
     Path(name): Path<String>,
-    Json(body): Json<Named>,
+    body: Result<Json<Named>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
     caller.person()?;
+    let Json(body) = body?;
     if body.name.trim() != name {
         return Err(ApiError::bad_request(
             "Type the database's name exactly to delete it.",

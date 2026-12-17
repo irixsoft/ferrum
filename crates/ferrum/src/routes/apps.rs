@@ -1,6 +1,7 @@
 use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::AppState;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State as Extract};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get};
@@ -558,9 +559,10 @@ async fn remove(
     Extract(app): Extract<AppState>,
     caller: Caller,
     Path(slug): Path<String>,
-    Json(body): Json<Deletion>,
+    body: Result<Json<Deletion>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
     caller.person()?;
+    let Json(body) = body?;
     let found = find(&app, &slug).await?;
     if body.name.trim() != found.name {
         return Err(ApiError::bad_request(

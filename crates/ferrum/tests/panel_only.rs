@@ -162,6 +162,36 @@ async fn a_write_token_is_refused_every_host_security_write_and_deletion_and_not
 }
 
 #[tokio::test]
+async fn a_write_token_is_refused_before_its_request_body_is_read() {
+    let (h, cookie) = signed_in().await;
+    h.create_app("ledger", &cookie).await;
+    let token = h.machine_token(false).await;
+    for (method, uri) in [
+        ("DELETE", "/api/apps/ledger"),
+        ("DELETE", "/api/databases/ledger_prod"),
+        ("POST", "/api/security/allowlist"),
+        ("POST", "/api/security/ssh/disable-passwords"),
+    ] {
+        let res = h
+            .send(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{method} {uri}");
+        assert_eq!(res.json["error"], PANEL_ONLY, "{method} {uri}");
+    }
+    assert_eq!(
+        h.get_with_cookie("/api/apps/ledger", &cookie).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn a_signed_in_person_deletes_an_app() {
     let (h, cookie) = signed_in().await;
     h.create_app("ledger", &cookie).await;
