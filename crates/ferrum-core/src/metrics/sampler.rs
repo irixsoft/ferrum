@@ -2,6 +2,7 @@ use super::{HOST, INTERVAL, Sample, cpu, now, prune, record};
 use crate::apps::{self, App};
 use crate::deploy;
 use crate::events::{self, Kind};
+use crate::postgres::connections;
 use crate::state::State;
 use ferrum_platform::{Platform, ProcStat};
 use std::collections::{HashMap, HashSet};
@@ -57,12 +58,25 @@ impl Sampler {
 
     pub async fn tick(&mut self) -> anyhow::Result<()> {
         self.ticks += 1;
+        if let Err(e) = self.sample_connections().await {
+            tracing::warn!(error = ?e, "counting database connections");
+        }
         self.sample_host().await?;
         self.sample_apps().await?;
         if self.ticks.is_multiple_of(PRUNE_EVERY_TICKS) {
             prune(&self.state).await?;
         }
         Ok(())
+    }
+
+    async fn sample_connections(&self) -> anyhow::Result<()> {
+        if self.platform.postgres_major_installed().is_none() {
+            return Ok(());
+        }
+        let at = now();
+        let platform = self.platform.clone();
+        let counts = tokio::task::spawn_blocking(move || connections::now(&*platform)).await??;
+        connections::record(&self.state, at, &counts).await
     }
 
     async fn sample_host(&mut self) -> anyhow::Result<()> {
@@ -189,7 +203,85 @@ mod tests {
     use super::*;
     use crate::apps::tests::{new_app, state};
     use crate::metrics::{latest, series};
+    use crate::postgres::{self, NewRole, roles, tests::new};
     use ferrum_platform::{CgroupStats, FakePlatform};
+
+    async fn readings_now(state: &State) -> Vec<(String, String, u32, u32)> {
+        sqlx::query_as(
+            "SELECT d.name, r.role, r.busy, r.idle FROM connection_readings r
+             JOIN databases d ON d.id = r.database_id ORDER BY d.name, r.role",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn ledger_and_docs(state: &State, platform: &FakePlatform) {
+        let ledger = postgres::create(state, platform, new("ledger_prod"))
+            .await
+            .unwrap();
+        roles::create(
+            state,
+            platform,
+            &ledger,
+            NewRole {
+                name: "app".into(),
+                ..NewRole::default()
+            },
+        )
+        .await
+        .unwrap();
+        postgres::create(state, platform, new("docs_prod"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tick_writes_one_reading_per_managed_database_and_role_zeros_included() {
+        let (_d, state) = state().await;
+        let platform = Arc::new(FakePlatform::new());
+        ledger_and_docs(&state, &platform).await;
+        platform.set_postgres_major(18);
+        platform.answer_sql(
+            "pg_stat_activity",
+            "ledger_prod|ledger_prod|active|2\n\
+             ledger_prod|ledger_prod|idle|3\n\
+             docs_prod|docs_prod|idle|1\n\
+             ledger_prod|stranger|active|5\n",
+        );
+        let mut sampler = Sampler::new(state.clone(), platform.clone());
+        sampler.tick().await.unwrap();
+        assert_eq!(
+            readings_now(&state).await,
+            vec![
+                ("docs_prod".into(), "docs_prod".into(), 0, 1),
+                ("ledger_prod".into(), "ledger_prod".into(), 2, 3),
+                ("ledger_prod".into(), "ledger_prod_app".into(), 0, 0),
+            ]
+        );
+        assert_eq!(
+            platform
+                .calls_matching(&format!("postgres_sql postgres {}", connections::QUERY))
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn no_reading_is_taken_while_postgres_is_not_installed() {
+        let (_d, state) = state().await;
+        let platform = Arc::new(FakePlatform::new());
+        ledger_and_docs(&state, &platform).await;
+        let mut sampler = Sampler::new(state.clone(), platform.clone());
+        sampler.tick().await.unwrap();
+        assert!(readings_now(&state).await.is_empty());
+        assert!(
+            !platform
+                .calls()
+                .iter()
+                .any(|c| c.contains("pg_stat_activity"))
+        );
+    }
 
     #[tokio::test]
     async fn each_tick_after_the_first_records_the_host_and_every_running_app() {

@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT d.id AS \"id!\", d.name AS \"database!\", r.name AS \"role!\"\n           FROM databases d JOIN database_roles r ON r.database_id = d.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "database!",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "role!",
+        "ordinal": 2,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "afee44edd8c93c4b30599d11dff53d63cdd46d46cf0e2be0050196207f390eb2"
+}
