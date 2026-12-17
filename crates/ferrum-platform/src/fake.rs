@@ -1,7 +1,7 @@
 use crate::exec::{Exit, Stream};
 use crate::{
-    Ban, CgroupStats, DiskUsage, FirewallRule, JournalLine, KeyFingerprint, MemInfo, Platform,
-    PlatformError, ProcStat, RunSpec, ServiceAction, Sshd,
+    Ban, CgroupStats, Direction, DiskUsage, FirewallRule, IpVersion, JournalLine, KeyFingerprint,
+    MemInfo, Platform, PlatformError, ProcStat, RuleAction, RunSpec, ServiceAction, Sshd,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -187,6 +187,7 @@ impl FakePlatform {
             fingerprint: format!("SHA256:fake{n}"),
             comment: comment.to_string(),
             kind: "ED25519".into(),
+            accounts: vec!["root".into()],
         });
     }
 
@@ -908,10 +909,21 @@ impl Platform for FakePlatform {
         self.record(format!("ufw_apply {}", allow.join(" ")))?;
         let rules: Vec<FirewallRule> = allow
             .iter()
-            .map(|port| FirewallRule {
-                port: port.to_string(),
-                action: "allow".into(),
-                from: "Anywhere".into(),
+            .map(|spec| {
+                let (port, protocol) = match spec.split_once('/') {
+                    Some((port, protocol)) => (port, Some(protocol.to_string())),
+                    None => (*spec, None),
+                };
+                FirewallRule {
+                    port: port.to_string(),
+                    protocol,
+                    destination: None,
+                    from: "Anywhere".into(),
+                    action: RuleAction::Allow,
+                    direction: Direction::In,
+                    ip: IpVersion::Both,
+                    note: None,
+                }
             })
             .collect();
         let mut inner = self.inner.lock().unwrap();
@@ -1269,7 +1281,10 @@ mod tests {
         p.ufw_enable().unwrap();
         let rules = p.ufw_status().unwrap().unwrap();
         assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0].port, "2222/tcp");
+        assert_eq!(
+            (rules[0].port.as_str(), rules[0].protocol.as_deref()),
+            ("2222", Some("tcp"))
+        );
         assert!(p.calls().contains(&"ufw_apply 2222/tcp 80/tcp".to_string()));
         p.iptables_restore("*filter\nCOMMIT\n").unwrap();
         p.iptables_flush().unwrap();

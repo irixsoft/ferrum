@@ -14,8 +14,8 @@ pub fn status(platform: &dyn Platform, sshd: Sshd) -> anyhow::Result<Firewall> {
     Ok(Firewall {
         enabled: rules.is_some(),
         ssh_port: sshd.port,
+        persisted: rules.is_none() && platform.file_exists(Path::new(RULES_V4)),
         rules: rules.unwrap_or_default(),
-        persisted: platform.file_exists(Path::new(RULES_V4)),
     })
 }
 
@@ -108,7 +108,13 @@ mod tests {
         assert!(!after.persisted);
         assert_eq!(after.ssh_port, 2222);
         assert_eq!(after.rules.len(), 3);
-        assert_eq!(after.rules[0].port, "2222/tcp");
+        assert_eq!(
+            (
+                after.rules[0].port.as_str(),
+                after.rules[0].protocol.as_deref()
+            ),
+            ("2222", Some("tcp"))
+        );
         let again = enable(&p).unwrap_err();
         assert!(matches!(
             again.downcast_ref::<SecurityError>(),
@@ -211,6 +217,19 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn the_rule_restore_note_applies_while_the_firewall_is_off_and_not_once_it_is_on() {
+        let p = FakePlatform::new();
+        p.write_file(Path::new(RULES_V4), "*filter\nCOMMIT\n", 0o644)
+            .unwrap();
+        let sshd = p.sshd_effective().unwrap();
+        assert!(status(&p, sshd).unwrap().persisted);
+        p.set_ufw(Some(Vec::new()));
+        let on = status(&p, sshd).unwrap();
+        assert!(on.enabled);
+        assert!(!on.persisted);
     }
 
     #[test]

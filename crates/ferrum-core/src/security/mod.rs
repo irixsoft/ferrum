@@ -32,6 +32,7 @@ pub struct Firewall {
     pub enabled: bool,
     pub ssh_port: u16,
     pub rules: Vec<FirewallRule>,
+    /// Only while the firewall is off: the host restores its own rules from `rules.v4` at boot.
     pub persisted: bool,
 }
 
