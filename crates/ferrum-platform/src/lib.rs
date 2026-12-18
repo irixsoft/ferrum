@@ -334,6 +334,7 @@ pub trait Platform: Send + Sync {
     fn fail2ban_jails(&self) -> Result<Vec<String>, PlatformError>;
     fn fail2ban_bans(&self, jail: &str) -> Result<Vec<Ban>, PlatformError>;
     fn fail2ban_unban(&self, jail: &str, ip: &str) -> Result<(), PlatformError>;
+    fn fail2ban_check(&self) -> Result<(), PlatformError>;
     fn sshd_effective(&self) -> Result<Sshd, PlatformError>;
     fn sshd_test(&self) -> Result<(), PlatformError>;
     fn authorized_keys(&self) -> Result<Vec<KeyFingerprint>, PlatformError>;

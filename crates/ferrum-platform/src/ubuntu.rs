@@ -29,6 +29,7 @@ pub const PG_USER: &str = "postgres";
 pub const NGINX_LOG_DIR: &str = "/var/log/nginx";
 pub const FAIL2BAN_UNIT: &str = "fail2ban";
 pub const FAIL2BAN_JAIL_LOCAL: &str = "/etc/fail2ban/jail.d/ferrum.local";
+pub const FAIL2BAN_PURGE_LOCAL: &str = "/etc/fail2ban/fail2ban.d/ferrum.local";
 pub const SSH_UNIT: &str = "ssh";
 /// Sorts before cloud-init's `50-cloud-init.conf`; sshd keeps the first value it reads.
 pub const SSHD_DROPIN: &str = "/etc/ssh/sshd_config.d/10-ferrum.conf";
@@ -1603,6 +1604,10 @@ impl Platform for Ubuntu {
 
     fn fail2ban_unban(&self, jail: &str, ip: &str) -> Result<(), PlatformError> {
         exec::run(&["fail2ban-client", "set", jail, "unbanip", ip]).map(|_| ())
+    }
+
+    fn fail2ban_check(&self) -> Result<(), PlatformError> {
+        exec::run(&["fail2ban-client", "-t"]).map(|_| ())
     }
 
     fn sshd_effective(&self) -> Result<Sshd, PlatformError> {
