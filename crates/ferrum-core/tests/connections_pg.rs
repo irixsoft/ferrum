@@ -1,4 +1,5 @@
 use ferrum_core::postgres::connections::{Count, QUERY, parse};
+use ferrum_platform::ubuntu::PG_APPLICATION_NAME;
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -70,7 +71,7 @@ impl Drop for Cleanup {
 }
 
 #[test]
-fn a_real_postgres_counts_idle_and_open_transaction_sessions_and_no_background_worker() {
+fn a_real_postgres_counts_idle_and_open_transaction_sessions_but_no_worker_or_ferrum_restore() {
     let Ok(url) = std::env::var("FERRUM_TEST_POSTGRES") else {
         return;
     };
@@ -92,6 +93,11 @@ fn a_real_postgres_counts_idle_and_open_transaction_sessions_and_no_background_w
     cleanup
         .sessions
         .push(session(&theirs, "BEGIN;\nSELECT 1;\n"));
+    let separator = if theirs.contains('?') { '&' } else { '?' };
+    let restore = format!("{theirs}{separator}application_name={PG_APPLICATION_NAME}");
+    cleanup
+        .sessions
+        .push(session(&restore, "BEGIN;\nSELECT 1;\n"));
 
     let expected = vec![Count {
         database,
@@ -100,6 +106,17 @@ fn a_real_postgres_counts_idle_and_open_transaction_sessions_and_no_background_w
         idle: 2,
     }];
     let deadline = Instant::now() + Duration::from_secs(15);
+    let restoring = format!(
+        "SELECT count(*) FROM pg_stat_activity WHERE usename = '{role}' \
+         AND application_name = '{PG_APPLICATION_NAME}' AND state = 'idle in transaction';"
+    );
+    while psql(&url, &restoring).trim() != "1" {
+        assert!(
+            Instant::now() < deadline,
+            "the restore-named session never opened"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let counts = loop {
         let counts = parse(&psql(&url, QUERY));
         let ours: Vec<Count> = counts.iter().filter(|c| c.role == role).cloned().collect();

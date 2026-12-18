@@ -44,6 +44,7 @@ pub const UFW_BEFORE6_RULES: &str = "/etc/ufw/before6.rules";
 pub const NGINX_USER: &str = "nginx";
 pub const NGINX_LOG_GROUP: &str = "adm";
 pub const PG_HOST: &str = "127.0.0.1";
+pub const PG_APPLICATION_NAME: &str = "ferrum";
 pub const ROOT_AUTHORIZED_KEYS: &str = "/root/.ssh/authorized_keys";
 const HOME_DIR: &str = "/home";
 const AUTHORIZED_KEYS: &str = ".ssh/authorized_keys";
@@ -1204,7 +1205,11 @@ impl Platform for Ubuntu {
         argv.extend([
             "-h", PG_HOST, "-p", &port, "-U", role, "-d", database, &from,
         ]);
-        exec::run_env(&argv, &[("PGPASSWORD", password)]).map(|_| ())
+        exec::run_env(
+            &argv,
+            &[("PGPASSWORD", password), ("PGAPPNAME", PG_APPLICATION_NAME)],
+        )
+        .map(|_| ())
     }
 
     fn postgres_restore_sql_as(
@@ -1235,7 +1240,7 @@ impl Platform for Ubuntu {
                 "-f",
                 &from,
             ],
-            &[("PGPASSWORD", password)],
+            &[("PGPASSWORD", password), ("PGAPPNAME", PG_APPLICATION_NAME)],
         )
         .map(|_| ())
     }

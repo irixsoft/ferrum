@@ -3,10 +3,10 @@ use crate::state::State;
 use ferrum_platform::Platform;
 use serde::Serialize;
 
-/// Client connections only, without the session Ferrum itself runs this as, one row per
-/// `database|role|state|count`.
+/// Client connections other than Ferrum's own, one row per `database|role|state|count`.
 pub const QUERY: &str = "SELECT datname, usename, state, count(*) FROM pg_stat_activity \
      WHERE backend_type = 'client backend' AND usename <> session_user \
+     AND application_name <> 'ferrum' \
      GROUP BY datname, usename, state;\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
