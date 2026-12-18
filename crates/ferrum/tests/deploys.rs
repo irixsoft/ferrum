@@ -588,3 +588,69 @@ async fn a_deploy_applies_its_file_when_follow_is_turned_off_while_it_runs() {
     );
     assert_eq!(app["follow_repo_file"], false);
 }
+
+#[tokio::test]
+async fn a_following_deploy_moves_a_locked_runtime_version() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.5").await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.6").await;
+    github.serve_repo(
+        "irixsoft/ledger",
+        &[("ferrum.toml", "runtime = \"bun\"\nversion = \"1.4.5\"\n")],
+    );
+    let mut body: Value = serde_json::from_str(&static_app_json("ledger")).unwrap();
+    body["follow_repo_file"] = true.into();
+    body["runtime"] = "bun".into();
+    body["toolchain"] = "bun".into();
+    body["runtime_version"] = "1.4.5".into();
+    let created = h.create_app_from(&body.to_string(), &cookie).await;
+    assert_eq!(
+        created["file_record"],
+        json!({ "runtime": "bun", "version": "1.4.5" })
+    );
+
+    let refused = h
+        .patch_with_cookie(
+            "/api/apps/ledger",
+            r#"{"runtime_version":"1.4.6"}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.json);
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "runtime = \"bun\"\nversion = \"1.4.6\"\n")]);
+    let (_id, outcome) = deploy_ledger(&h, &cookie).await;
+    assert_eq!(outcome, "Live");
+
+    let app = h.get_with_cookie("/api/apps/ledger", &cookie).await.json;
+    assert_eq!(app["runtime_version"], "1.4.6");
+    assert_eq!(
+        app["file_record"],
+        json!({ "runtime": "bun", "version": "1.4.6" })
+    );
+
+    let locked = h
+        .patch_with_cookie(
+            "/api/apps/ledger",
+            r#"{"runtime_version":"1.4.5"}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(locked.status, StatusCode::CONFLICT, "{}", locked.json);
+    assert_eq!(
+        locked.json["error"],
+        "ferrum.toml sets the version for this app. Change it in the repo, or turn off Follow the repo's file."
+    );
+
+    let unlocked = h
+        .patch_with_cookie(
+            "/api/apps/ledger",
+            r#"{"runtime_version":"1.4.5","follow_repo_file":false}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(unlocked.status, StatusCode::OK, "{}", unlocked.json);
+    assert_eq!(unlocked.json["runtime_version"], "1.4.5");
+    assert_eq!(unlocked.json["follow_repo_file"], false);
+}
