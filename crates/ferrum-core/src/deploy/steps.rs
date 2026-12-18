@@ -278,7 +278,7 @@ impl Job {
         }
         Ok(Some(format!(
             "{TOML_NAME} asks for {} {version}, which is not installed. Install it from System → Runtimes, then deploy again.",
-            runtime_name(kind)
+            kind.label()
         )))
     }
 
@@ -1090,14 +1090,6 @@ fn describe_manifest(manifest: &Manifest, applied: &App) -> String {
     )
 }
 
-fn runtime_name(kind: RuntimeKind) -> &'static str {
-    match kind {
-        RuntimeKind::Node => "Node",
-        RuntimeKind::Bun => "Bun",
-        RuntimeKind::Dotnet => ".NET",
-    }
-}
-
 /// `None` when the file left the runtime as it was.
 fn runtime_line(before: (RuntimeKind, &str), after: (RuntimeKind, &str)) -> Option<String> {
     if before == after {
@@ -1106,11 +1098,11 @@ fn runtime_line(before: (RuntimeKind, &str), after: (RuntimeKind, &str)) -> Opti
     let new = if before.0 == after.0 {
         after.1.to_string()
     } else {
-        format!("{} {}", runtime_name(after.0), after.1)
+        format!("{} {}", after.0.label(), after.1)
     };
     Some(format!(
         "Runtime: {} {} → {new}, from {TOML_NAME}",
-        runtime_name(before.0),
+        before.0.label(),
         before.1
     ))
 }
