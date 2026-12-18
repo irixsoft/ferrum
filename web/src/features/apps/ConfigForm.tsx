@@ -7,6 +7,7 @@ import { Code } from "@/components/ui/Code";
 import { Segmented } from "@/components/ui/Segmented";
 import { runtimeLabel } from "@/components/RuntimeMark";
 import { useGithubTags } from "@/lib/api";
+import { FROM_FILE, locked, runtimeLine } from "@/lib/locks";
 import { isFolder, reconcileDomains, reconcileRoutes, renameInDomains, renameInRoutes, routable } from "@/lib/processes";
 import { SLUG_MAX, slugify } from "@/lib/slug";
 import { DomainsEditor, type DomainDraft } from "./DomainsEditor";
@@ -16,6 +17,8 @@ import type {
   AppChanges,
   Detection,
   Detected,
+  FileKey,
+  FileRecord,
   NewApp,
   Process,
   ProcessInput,
@@ -53,6 +56,11 @@ const INPUT =
   "w-full h-9 px-3 bg-inset border border-line-strong rounded-control text-sm text-ink placeholder:text-ink-4 disabled:opacity-50";
 const MONO = `${INPUT} font-mono text-[13px]`;
 const RUNTIMES: Runtime[] = ["node", "bun", "dotnet"];
+const VERSION_HINT: Record<Runtime, string> = {
+  node: "A full version, such as 22.11.0",
+  bun: "A full version, such as 1.4.5",
+  dotnet: "A channel, such as 10.0",
+};
 const SWITCH = [
   { value: "off", label: "Off" },
   { value: "on", label: "On" },
@@ -227,6 +235,7 @@ export function ConfigForm({
   repository,
   onChange,
   sources = {},
+  record,
   creating,
   onToolchainChange,
 }: {
@@ -234,6 +243,8 @@ export function ConfigForm({
   repository: string;
   onChange: (d: Draft) => void;
   sources?: Sources;
+  /** What the repo's ferrum.toml states; a field it states is read-only while Follow is on. */
+  record: FileRecord | null;
   creating: boolean;
   /** Called instead of `onChange` when the toolchain changes, with the version cleared. */
   onToolchainChange?: (d: Draft) => void;
@@ -242,9 +253,10 @@ export function ConfigForm({
   const tags = useGithubTags(repository);
   const tagNames = (tags.data ?? []).map((t) => t.name);
   const refOptions = tagNames.includes(draft.git_ref) ? tagNames : [draft.git_ref, ...tagNames];
-  const file = sources.follow_repo_file;
-  const locked = draft.follow_repo_file && file !== undefined;
-  const lockedCommand = (field: CommandField) => locked && sources[field] === file;
+  const lock = (key: FileKey) => locked(draft.follow_repo_file, record, key);
+  const processesLocked = lock("processes");
+  const pathsLocked = lock("paths");
+  const runtimeNote = lock("runtime") || lock("version") ? runtimeLine(draft, record) : null;
   const targets = routable(draft.processes);
   const hasFolder = draft.processes.some(isFolder);
 
@@ -324,8 +336,13 @@ export function ConfigForm({
       <Card>
         <CardHeader title="Runtime" hint="Toolchains install into /var/lib/ferrum/runtimes, one version per app" />
         <CardBody className="grid gap-4 sm:grid-cols-2">
-          <Field label="Runtime" source={sources.runtime}>
-            <select value={draft.runtime} onChange={(e) => pick(e.target.value as Runtime)} className={INPUT}>
+          <Field label="Runtime" source={sources.runtime} locked={lock("runtime")}>
+            <select
+              value={draft.runtime}
+              disabled={lock("runtime")}
+              onChange={(e) => pick(e.target.value as Runtime)}
+              className={INPUT}
+            >
               {RUNTIMES.map((r) => (
                 <option key={r} value={r}>
                   {runtimeLabel(r)}
@@ -336,22 +353,29 @@ export function ConfigForm({
           <Field
             label={`${runtimeLabel(draft.runtime)} version`}
             source={sources.runtime_version}
-            hint={draft.runtime === "dotnet" ? "A channel, such as 10.0" : "A full version, such as 22.11.0"}
+            locked={lock("version")}
+            hint={VERSION_HINT[draft.runtime]}
           >
             <input
               value={draft.runtime_version}
+              disabled={lock("version")}
               onChange={(e) => set("runtime_version", e.target.value)}
               className={MONO}
             />
           </Field>
         </CardBody>
+        {runtimeNote ? (
+          <CardFoot>
+            <span>{runtimeNote}</span>
+          </CardFoot>
+        ) : null}
       </Card>
 
       <Card>
         <CardHeader
           title="Processes"
           hint="What runs under systemd, and what nginx serves from the release"
-          action={locked ? <Badge tone="accent">{file}</Badge> : null}
+          action={processesLocked ? <Badge tone="accent">{FROM_FILE}</Badge> : null}
         />
         <CardBody className="grid gap-3">
           <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -367,7 +391,7 @@ export function ConfigForm({
               options={[...SWITCH]}
             />
           </div>
-          {!locked && sources.processes && sources.processes !== file ? (
+          {!processesLocked && sources.processes && sources.processes !== sources.follow_repo_file ? (
             <div>
               <Badge tone="accent" className="max-w-full">
                 <span className="truncate">Detected — {sources.processes}</span>
@@ -378,13 +402,14 @@ export function ConfigForm({
             <ProcessRow
               key={i}
               process={p}
-              locked={locked}
+              locked={processesLocked}
+              startLocked={processesLocked || (p.name === "web" && lock("start"))}
               removable={draft.processes.length > 1}
               onChange={(next) => setProcess(i, next)}
               onRemove={() => setProcesses(draft.processes.filter((_, j) => j !== i))}
             />
           ))}
-          {locked ? null : (
+          {processesLocked ? null : (
             <div>
               <Button
                 size="sm"
@@ -403,10 +428,10 @@ export function ConfigForm({
           )}
         </CardBody>
         <CardFoot>
-          {locked ? (
+          {processesLocked ? (
             <span>
-              The repo&apos;s file decides processes, paths and commands on every deploy. Memory limits stay
-              editable here, because they belong to the server.
+              The repo&apos;s file decides the processes on every deploy. Memory limits stay editable here,
+              because they belong to the server.
             </span>
           ) : (
             <span>
@@ -421,10 +446,10 @@ export function ConfigForm({
       <Card>
         <CardHeader title="Commands" hint="Run as the app user, through sh -c, from the release directory" />
         <CardBody className="grid gap-4">
-          <Field label="Install" source={sources.install}>
+          <Field label="Install" source={sources.install} locked={lock("install")}>
             <input
               value={draft.install}
-              disabled={lockedCommand("install")}
+              disabled={lock("install")}
               onChange={(e) => set("install", e.target.value)}
               className={MONO}
             />
@@ -432,19 +457,20 @@ export function ConfigForm({
           <Field
             label="Build"
             source={sources.build}
+            locked={lock("build")}
             hint={hasFolder ? "A folder process needs the build that produces it" : undefined}
           >
             <input
               value={draft.build}
-              disabled={lockedCommand("build")}
+              disabled={lock("build")}
               onChange={(e) => set("build", e.target.value)}
               className={MONO}
             />
           </Field>
-          <Field label="Migrations" source={sources.migrate} hint="Empty means none run">
+          <Field label="Migrations" source={sources.migrate} locked={lock("migrate")} hint="Empty means none run">
             <input
               value={draft.migrate}
-              disabled={lockedCommand("migrate")}
+              disabled={lock("migrate")}
               onChange={(e) => set("migrate", e.target.value)}
               className={MONO}
             />
@@ -464,14 +490,14 @@ export function ConfigForm({
         <CardHeader
           title="Paths"
           hint="Which process answers each path"
-          action={locked ? <Badge tone="accent">{file}</Badge> : null}
+          action={pathsLocked ? <Badge tone="accent">{FROM_FILE}</Badge> : null}
         />
         <CardBody className="grid gap-2">
           {draft.routes.map((route, i) => (
             <div key={i} className="flex items-center gap-2 flex-wrap">
               <input
                 value={route.path}
-                disabled={locked}
+                disabled={pathsLocked}
                 onChange={(e) => set("routes", replaceAt(draft.routes, i, { ...route, path: e.target.value }))}
                 placeholder="/"
                 aria-label="Path"
@@ -480,7 +506,7 @@ export function ConfigForm({
               <span className="text-ink-4">→</span>
               <select
                 value={route.process}
-                disabled={locked}
+                disabled={pathsLocked}
                 aria-label="Process"
                 onChange={(e) => set("routes", replaceAt(draft.routes, i, { ...route, process: e.target.value }))}
                 className={`${MONO} w-auto flex-1 min-w-[7rem] sm:flex-none sm:w-40`}
@@ -495,7 +521,7 @@ export function ConfigForm({
                 <input
                   type="checkbox"
                   checked={route.websocket}
-                  disabled={locked}
+                  disabled={pathsLocked}
                   onChange={(e) =>
                     set("routes", replaceAt(draft.routes, i, { ...route, websocket: e.target.checked }))
                   }
@@ -506,14 +532,14 @@ export function ConfigForm({
                 size="icon"
                 variant="ghost"
                 aria-label="Remove path"
-                disabled={locked || draft.routes.length === 1}
+                disabled={pathsLocked || draft.routes.length === 1}
                 onClick={() => set("routes", draft.routes.filter((_, j) => j !== i))}
               >
                 <X size={14} />
               </Button>
             </div>
           ))}
-          {locked ? null : (
+          {pathsLocked ? null : (
             <div>
               <Button
                 size="sm"
@@ -555,9 +581,14 @@ export function ConfigForm({
       </Card>
 
       <Card>
-        <CardHeader title="System packages" hint="apt packages installed before the first build" />
+        <CardHeader
+          title="System packages"
+          hint="apt packages installed before the first build"
+          action={lock("packages") ? <Badge tone="accent">{FROM_FILE}</Badge> : null}
+        />
         <CardBody>
           <ListEditor
+            locked={lock("packages")}
             items={draft.packages}
             onChange={(items) => set("packages", items)}
             placeholder="ffmpeg"
@@ -611,12 +642,14 @@ export function ConfigForm({
 function ProcessRow({
   process: p,
   locked,
+  startLocked,
   removable,
   onChange,
   onRemove,
 }: {
   process: ProcessInput;
   locked: boolean;
+  startLocked: boolean;
   removable: boolean;
   onChange: (p: ProcessInput) => void;
   onRemove: () => void;
@@ -676,7 +709,7 @@ function ProcessRow({
             <Field label="Start command">
               <input
                 value={p.start ?? ""}
-                disabled={locked}
+                disabled={startLocked}
                 onChange={(e) => onChange({ ...p, start: e.target.value })}
                 placeholder="bun run start"
                 className={MONO}
@@ -738,18 +771,22 @@ function Field({
   label,
   hint,
   source,
+  locked,
   children,
 }: {
   label: string;
   hint?: string;
   source?: string;
+  locked?: boolean;
   children: ReactNode;
 }) {
   return (
     <div className="min-w-0">
       <div className="flex items-center gap-2 mb-1.5 flex-wrap">
         <label className="text-[13px] text-ink-3">{label}</label>
-        {source ? (
+        {locked ? (
+          <Badge tone="accent">{FROM_FILE}</Badge>
+        ) : source ? (
           <Badge tone="accent" className="max-w-full">
             <span className="truncate">{source.startsWith("from ") ? source : `Detected — ${source}`}</span>
           </Badge>
@@ -762,12 +799,14 @@ function Field({
 }
 
 function ListEditor({
+  locked,
   items,
   onChange,
   placeholder,
   mono,
   source,
 }: {
+  locked: boolean;
   items: string[];
   onChange: (items: string[]) => void;
   placeholder: string;
@@ -782,6 +821,8 @@ function ListEditor({
     setPending("");
   };
 
+  if (locked && !items.length) return <span className="text-[13px] text-ink-4">None</span>;
+
   return (
     <div className="grid gap-2">
       {items.length ? (
@@ -789,35 +830,39 @@ function ListEditor({
           {items.map((item) => (
             <Badge key={item} mono={mono}>
               {item}
-              <button
-                onClick={() => onChange(items.filter((i) => i !== item))}
-                aria-label={`Remove ${item}`}
-                className="text-ink-4 hover:text-ink"
-              >
-                <X size={11} />
-              </button>
+              {locked ? null : (
+                <button
+                  onClick={() => onChange(items.filter((i) => i !== item))}
+                  aria-label={`Remove ${item}`}
+                  className="text-ink-4 hover:text-ink"
+                >
+                  <X size={11} />
+                </button>
+              )}
             </Badge>
           ))}
-          {source ? <Badge tone="accent">Detected — {source}</Badge> : null}
+          {source && !locked ? <Badge tone="accent">Detected — {source}</Badge> : null}
         </div>
       ) : null}
-      <div className="flex gap-2">
-        <input
-          value={pending}
-          onChange={(e) => setPending(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              add();
-            }
-          }}
-          placeholder={placeholder}
-          className={`${mono ? MONO : INPUT} flex-1`}
-        />
-        <Button variant="secondary" onClick={add}>
-          Add
-        </Button>
-      </div>
+      {locked ? null : (
+        <div className="flex gap-2">
+          <input
+            value={pending}
+            onChange={(e) => setPending(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                add();
+              }
+            }}
+            placeholder={placeholder}
+            className={`${mono ? MONO : INPUT} flex-1`}
+          />
+          <Button variant="secondary" onClick={add}>
+            Add
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
