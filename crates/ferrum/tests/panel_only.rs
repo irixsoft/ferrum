@@ -128,6 +128,7 @@ async fn a_write_token_is_refused_every_host_security_write_and_deletion_and_not
         ("POST", "/api/security/updates", ""),
         ("DELETE", "/api/apps/ledger", r#"{"name":"ledger"}"#),
         ("DELETE", "/api/apps/ledger/domains/ledger.example.com", ""),
+        ("PATCH", "/api/apps/ledger", r#"{"domains":[]}"#),
         ("DELETE", "/api/apps/ledger/redis", ""),
         ("DELETE", "/api/apps/ledger/databases/ledger_prod", ""),
         (

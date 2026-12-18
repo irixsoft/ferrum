@@ -519,10 +519,20 @@ async fn release_redis(
 
 async fn update(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(slug): Path<String>,
     Json(changes): Json<AppChanges>,
 ) -> ApiResult<Json<apps::App>> {
+    if let Some(list) = &changes.domains {
+        let found = find(&app, &slug).await?;
+        if found
+            .domains
+            .iter()
+            .any(|d| !list.iter().any(|n| n.domain == d.domain))
+        {
+            caller.person()?;
+        }
+    }
     Ok(Json(apply(&app, &slug, changes).await?))
 }
 
