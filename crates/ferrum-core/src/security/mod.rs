@@ -14,6 +14,18 @@ use std::sync::Mutex;
 pub enum SecurityError {
     #[error("The firewall is already enabled.")]
     AlreadyEnabled,
+    #[error("The firewall is off; turn it on first.")]
+    FirewallOff,
+    #[error("That rule is already there.")]
+    RuleExists,
+    #[error("That rule is Protected and cannot be removed.")]
+    Protected,
+    #[error("Port must be a number from 1 to 65535, or a range such as 49160:49200.")]
+    BadPort,
+    #[error("From must be an IP address or a range such as 203.0.113.0/24.")]
+    BadSource,
+    #[error("A note can be up to 40 characters, without quotes.")]
+    BadNote,
     #[error(
         "No SSH key is installed. Add your public key to {} and it will appear here.",
         ROOT_AUTHORIZED_KEYS
@@ -31,8 +43,16 @@ pub enum SecurityError {
 pub struct Firewall {
     pub enabled: bool,
     pub ssh_port: u16,
-    pub rules: Vec<FirewallRule>,
+    pub rules: Vec<RuleView>,
+    /// Only while the firewall is off: the host restores its own rules from `rules.v4` at boot.
     pub persisted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleView {
+    #[serde(flatten)]
+    pub rule: FirewallRule,
+    pub protected: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

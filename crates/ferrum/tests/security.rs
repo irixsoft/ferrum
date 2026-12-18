@@ -1,8 +1,9 @@
 mod support;
 
-use axum::http::StatusCode;
-use ferrum_platform::Sshd;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use ferrum_platform::ubuntu::{APT_AUTO_UPGRADES, FAIL2BAN_JAIL_LOCAL, SSHD_DROPIN};
+use ferrum_platform::{Platform, Sshd};
 use support::{HOSTNAME, signed_in};
 
 #[tokio::test]
@@ -68,7 +69,8 @@ async fn the_firewall_reads_the_ssh_port_first_and_refuses_a_second_enable() {
     assert_eq!(after["firewall"]["persisted"], false);
     assert_eq!(after["firewall"]["enabled"], true);
     assert_eq!(after["firewall"]["rules"].as_array().unwrap().len(), 3);
-    assert_eq!(after["firewall"]["rules"][0]["port"], "2222/tcp");
+    assert_eq!(after["firewall"]["rules"][0]["port"], "2222");
+    assert_eq!(after["firewall"]["rules"][0]["protocol"], "tcp");
 
     let again = h
         .post_with_cookie("/api/security/firewall", "", &cookie)
@@ -266,4 +268,133 @@ async fn updates_and_password_login_are_switched_behind_their_guards() {
         .position(|c| c == "service reload-or-restart ssh")
         .unwrap();
     assert!(tested < reloaded);
+}
+
+const RULES: &str = "/api/security/firewall/rules";
+const COTURN: &str = r#"{"port":"3478","protocol":"udp","from":"","note":"coturn"}"#;
+
+#[tokio::test]
+async fn a_write_token_is_refused_a_firewall_rule_and_nothing_is_added() {
+    let (h, cookie) = signed_in().await;
+    h.platform.set_ufw(Some(Vec::new()));
+    let token = h.machine_token(false).await;
+    for body in [COTURN, "", r#"{"port":70000}"#] {
+        let refused = h.post_with_bearer(RULES, body, &token).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(refused.json["error"], "Sign in to the panel to do that.");
+    }
+    assert!(h.platform.calls_matching("ufw_add").is_empty());
+    assert_eq!(h.platform.ufw_status().unwrap(), Some(Vec::new()));
+
+    let added = h.post_with_cookie(RULES, COTURN, &cookie).await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.json);
+    assert_eq!(added.json["enabled"], true);
+    let rule = &added.json["rules"][0];
+    assert_eq!(
+        (&rule["port"], &rule["protocol"], &rule["from"]),
+        (&"3478".into(), &"udp".into(), &"Anywhere".into())
+    );
+    assert_eq!(
+        (&rule["ip"], &rule["note"]),
+        (&"both".into(), &"coturn".into())
+    );
+}
+
+#[tokio::test]
+async fn an_add_is_refused_while_the_firewall_is_off_and_each_refusal_has_its_message() {
+    let (h, cookie) = signed_in().await;
+    let off = h.post_with_cookie(RULES, COTURN, &cookie).await;
+    assert_eq!(off.status, StatusCode::CONFLICT, "{}", off.json);
+    assert_eq!(off.json["error"], "The firewall is off; turn it on first.");
+    assert!(h.platform.calls_matching("ufw_add").is_empty());
+
+    h.platform.set_ufw(Some(Vec::new()));
+    let bad = h
+        .post_with_cookie(
+            RULES,
+            r#"{"port":"70000","protocol":"udp","from":"","note":""}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad.json["error"],
+        "Port must be a number from 1 to 65535, or a range such as 49160:49200."
+    );
+    let both = r#"{"port":"3478","protocol":"both","from":"Anywhere","note":""}"#;
+    let added = h.post_with_cookie(RULES, both, &cookie).await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.json);
+    assert_eq!(added.json["rules"].as_array().unwrap().len(), 2);
+    let again = h.post_with_cookie(RULES, both, &cookie).await;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+    assert_eq!(again.json["error"], "That rule is already there.");
+
+    h.platform.fail_next("ufw_add 53/udp");
+    let host = h
+        .post_with_cookie(
+            RULES,
+            r#"{"port":"53","protocol":"udp","from":"","note":""}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(host.status, StatusCode::BAD_REQUEST);
+    assert_eq!(host.json["error"], "The host refused: scripted failure");
+}
+
+const TURN: &str = r#"{"port":"3478","protocol":"udp","destination":null,"from":"Anywhere","action":"allow","direction":"in","ip":"both","note":"coturn","protected":false}"#;
+
+#[tokio::test]
+async fn a_write_token_is_refused_a_rule_removal_and_the_rule_stays() {
+    let (h, cookie) = signed_in().await;
+    h.platform.set_ufw(Some(Vec::new()));
+    let added = h.post_with_cookie(RULES, COTURN, &cookie).await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.json);
+    let token = h.machine_token(false).await;
+    for body in [TURN, "", r#"{"port":3478}"#] {
+        let refused = h
+            .send(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(RULES)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(refused.json["error"], "Sign in to the panel to do that.");
+    }
+    assert!(h.platform.calls_matching("ufw_delete").is_empty());
+    assert_eq!(h.platform.ufw_status().unwrap().unwrap().len(), 1);
+
+    let ssh = TURN.replace(r#""3478","protocol":"udp""#, r#""22","protocol":"tcp""#);
+    h.platform.set_ufw(Some(vec![
+        serde_json::from_str(TURN).unwrap(),
+        serde_json::from_str(&ssh).unwrap(),
+    ]));
+    let listed = h.get_with_cookie("/api/security", &cookie).await;
+    let protected: Vec<&serde_json::Value> = listed.json["firewall"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["protected"])
+        .collect();
+    assert_eq!(protected, [false, true]);
+    let kept = h.delete_json_with_cookie(RULES, &ssh, &cookie).await;
+    assert_eq!(kept.status, StatusCode::CONFLICT, "{}", kept.json);
+    assert_eq!(
+        kept.json["error"],
+        "That rule is Protected and cannot be removed."
+    );
+    let removed = h.delete_json_with_cookie(RULES, TURN, &cookie).await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.json);
+    assert_eq!(removed.json["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(removed.json["rules"][0]["port"], "22");
+    assert_eq!(removed.json["rules"][0]["protected"], true);
+
+    h.platform.set_ufw(None);
+    let off = h.delete_json_with_cookie(RULES, TURN, &cookie).await;
+    assert_eq!(off.status, StatusCode::CONFLICT, "{}", off.json);
+    assert_eq!(off.json["error"], "The firewall is off; turn it on first.");
 }

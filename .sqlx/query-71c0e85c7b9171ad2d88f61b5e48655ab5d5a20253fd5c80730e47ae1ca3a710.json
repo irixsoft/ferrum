@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE apps SET name = ?, git_ref = ?, root = ?, runtime = ?, toolchain = ?,\n                         runtime_version = ?, install_cmd = ?, build_cmd = ?, migrate_cmd = ?,\n                         startup_budget_secs = ?, cpu_percent = ?, pause_for_migrations = ?,\n                         follow_repo_file = ?, file_record = ?, updated_at = datetime('now')\n         WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 15
+    },
+    "nullable": []
+  },
+  "hash": "71c0e85c7b9171ad2d88f61b5e48655ab5d5a20253fd5c80730e47ae1ca3a710"
+}

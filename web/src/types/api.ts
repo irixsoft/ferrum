@@ -504,10 +504,22 @@ export interface MetricSeries {
   values: Record<string, number[]>;
 }
 
+export type RuleAction = "allow" | "deny" | "reject" | "limit";
+export type RuleDirection = "in" | "out";
+export type IpVersion = "both" | "v4" | "v6";
+
 export interface FirewallRule {
+  /** A port, a `low:high` range, a ufw profile name, or "Anywhere" for a rule that names no port. */
   port: string;
-  action: string;
+  protocol: string | null;
+  destination: string | null;
   from: string;
+  action: RuleAction;
+  direction: RuleDirection;
+  ip: IpVersion;
+  note: string | null;
+  /** SSH, 80 or 443 from Anywhere: the panel offers no Remove and the API refuses one. */
+  protected: boolean;
 }
 
 export interface BannedIp {
@@ -522,6 +534,8 @@ export interface KeyFingerprint {
   fingerprint: string;
   comment: string;
   kind: string;
+  /** Every account whose authorized_keys holds the key, root first. */
+  accounts: string[];
 }
 
 export interface JobStatus {
@@ -529,8 +543,23 @@ export interface JobStatus {
   error: string | null;
 }
 
+export interface Firewall {
+  enabled: boolean;
+  ssh_port: number;
+  rules: FirewallRule[];
+  persisted: boolean;
+}
+
+/** An empty `from` means Anywhere. */
+export interface NewFirewallRule {
+  port: string;
+  protocol: "tcp" | "udp" | "both";
+  from: string;
+  note: string;
+}
+
 export interface Security {
-  firewall: { enabled: boolean; ssh_port: number; rules: FirewallRule[]; persisted: boolean };
+  firewall: Firewall;
   bans: { installed: boolean; jails: string[]; banned: BannedIp[]; allowlist: string[] };
   updates: { enabled: boolean };
   ssh: { port: number; password_auth: boolean; keys: KeyFingerprint[] };

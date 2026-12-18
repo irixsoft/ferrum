@@ -310,6 +310,9 @@ pub async fn serve(data_dir: &Path) -> anyhow::Result<()> {
         Ok(n) => tracing::info!(apps = n, "app units moved to one per process"),
         Err(e) => tracing::warn!(error = %e, "moving app units to one per process"),
     }
+    if let Err(e) = ferrum_core::apps::fill_file_records(&state, deps.platform.as_ref()).await {
+        tracing::warn!(error = %e, "recording what each app's ferrum.toml states");
+    }
     let app_state = AppState::new(state.clone(), deps);
     ferrum_core::certs::spawn_sweeper(
         state.clone(),

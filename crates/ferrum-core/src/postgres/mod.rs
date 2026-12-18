@@ -1,3 +1,4 @@
+pub mod connections;
 pub mod install;
 pub mod restore;
 pub mod roles;
@@ -293,9 +294,17 @@ pub async fn delete(state: &State, platform: &dyn Platform, name: &str) -> anyho
     platform
         .postgres_sql(MAINTENANCE_DB, &sql::drop_database(&db.name, &names))
         .map_err(host_error)?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query!(
+        "DELETE FROM connection_readings WHERE database_id = ?",
+        db.id
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query!("DELETE FROM databases WHERE id = ?", db.id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 

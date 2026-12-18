@@ -1,18 +1,26 @@
 use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::{AppState, Install, Job, JobStatus};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State as Extract};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get, routing::post};
-use ferrum_core::security::{self, Security, SecurityError, bans, firewall, ssh, updates};
+use ferrum_core::security::firewall::NewRule;
+use ferrum_core::security::{
+    self, Firewall, Security, SecurityError, bans, firewall, ssh, updates,
+};
 use ferrum_core::setup;
-use ferrum_platform::PlatformError;
+use ferrum_platform::{FirewallRule, PlatformError};
 use serde::{Deserialize, Serialize};
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/security", get(status))
         .route("/api/security/firewall", post(enable_firewall))
+        .route(
+            "/api/security/firewall/rules",
+            post(add_rule).delete(remove_rule),
+        )
         .route("/api/security/fail2ban", post(enable_fail2ban))
         .route("/api/security/updates", post(enable_updates))
         .route("/api/security/bans/{ip}/unban", post(unban))
@@ -90,8 +98,9 @@ async fn accepted(app: &AppState) -> ApiResult<(StatusCode, Json<View>)> {
 
 async fn enable_firewall(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
 ) -> ApiResult<(StatusCode, Json<View>)> {
+    caller.person()?;
     let enabled = app
         .platform
         .ufw_status()
@@ -108,10 +117,41 @@ async fn enable_firewall(
     accepted(&app).await
 }
 
+async fn add_rule(
+    Extract(app): Extract<AppState>,
+    caller: Caller,
+    body: Result<Json<NewRule>, JsonRejection>,
+) -> ApiResult<Json<Firewall>> {
+    caller.person()?;
+    let Json(rule) = body?;
+    let platform = app.platform.clone();
+    let firewall = tokio::task::spawn_blocking(move || firewall::add(platform.as_ref(), &rule))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(security_error)?;
+    Ok(Json(firewall))
+}
+
+async fn remove_rule(
+    Extract(app): Extract<AppState>,
+    caller: Caller,
+    body: Result<Json<FirewallRule>, JsonRejection>,
+) -> ApiResult<Json<Firewall>> {
+    caller.person()?;
+    let Json(rule) = body?;
+    let platform = app.platform.clone();
+    let firewall = tokio::task::spawn_blocking(move || firewall::remove(platform.as_ref(), &rule))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(security_error)?;
+    Ok(Json(firewall))
+}
+
 async fn enable_fail2ban(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
 ) -> ApiResult<(StatusCode, Json<View>)> {
+    caller.person()?;
     let allowlist = bans::allowlist(&app.db).await?;
     let platform = app.platform.clone();
     start(&app, Job::Fail2ban, "fail2ban", move || {
@@ -122,8 +162,9 @@ async fn enable_fail2ban(
 
 async fn enable_updates(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
 ) -> ApiResult<(StatusCode, Json<View>)> {
+    caller.person()?;
     let platform = app.platform.clone();
     start(&app, Job::Updates, "Security updates", move || {
         updates::enable(platform.as_ref())
@@ -133,9 +174,10 @@ async fn enable_updates(
 
 async fn unban(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(ip): Path<String>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     bans::unban(app.platform.as_ref(), &ip).map_err(security_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -147,9 +189,11 @@ struct Address {
 
 async fn allowlist(
     Extract(app): Extract<AppState>,
-    _: Caller,
-    Json(body): Json<Address>,
+    caller: Caller,
+    body: Result<Json<Address>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
+    let Json(body) = body?;
     bans::allow(&app.db, app.platform.as_ref(), &body.ip)
         .await
         .map_err(security_error)?;
@@ -164,9 +208,11 @@ struct Confirmation {
 /// Typing the hostname is the confirmation; the keys are checked after, by the core.
 async fn disable_passwords(
     Extract(app): Extract<AppState>,
-    _: Caller,
-    Json(body): Json<Confirmation>,
+    caller: Caller,
+    body: Result<Json<Confirmation>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
+    let Json(body) = body?;
     let hostname = setup::hostname(&app.db).await?.unwrap_or_default();
     if body.name.trim() != hostname {
         return Err(ApiError::bad_request(format!(
@@ -179,7 +225,12 @@ async fn disable_passwords(
 
 fn security_error(e: anyhow::Error) -> ApiError {
     match e.downcast_ref::<SecurityError>() {
-        Some(SecurityError::AlreadyEnabled) => ApiError::conflict(e.to_string()),
+        Some(
+            SecurityError::AlreadyEnabled
+            | SecurityError::FirewallOff
+            | SecurityError::RuleExists
+            | SecurityError::Protected,
+        ) => ApiError::conflict(e.to_string()),
         Some(SecurityError::NotBanned(_)) => ApiError::not_found(e.to_string()),
         Some(_) => ApiError::bad_request(e.to_string()),
         None => match e.downcast_ref::<PlatformError>() {

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR IGNORE INTO connection_readings (at, database_id, role, busy, idle)\n             SELECT ?, database_id, name, ?, ? FROM database_roles WHERE database_id = ? AND name = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "a06642a312dc4249c4890671e6cfb8ce08bc674f86e5381d501f7727eef498a0"
+}

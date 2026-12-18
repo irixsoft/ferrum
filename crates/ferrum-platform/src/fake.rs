@@ -1,7 +1,7 @@
 use crate::exec::{Exit, Stream};
 use crate::{
-    Ban, CgroupStats, DiskUsage, FirewallRule, JournalLine, KeyFingerprint, MemInfo, Platform,
-    PlatformError, ProcStat, RunSpec, ServiceAction, Sshd,
+    Ban, CgroupStats, Direction, DiskUsage, FirewallRule, IpVersion, JournalLine, KeyFingerprint,
+    MemInfo, Platform, PlatformError, ProcStat, RuleAction, RunSpec, ServiceAction, Sshd,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,13 @@ use std::time::Duration;
 
 const FAKE_HEAD: &str = "0000000000000000000000000000000000000000";
 const FOLLOW_POLL: Duration = Duration::from_millis(10);
+/// The profiles Ubuntu's openssh-server and nginx packages install, as `ufw app info` lists them.
+const APP_PROFILES: [(&str, &str); 4] = [
+    ("OpenSSH", "22/tcp"),
+    ("Nginx Full", "80,443/tcp"),
+    ("Nginx HTTP", "80/tcp"),
+    ("Nginx HTTPS", "443/tcp"),
+];
 
 type Latch = Arc<(Mutex<bool>, Condvar)>;
 
@@ -187,6 +194,7 @@ impl FakePlatform {
             fingerprint: format!("SHA256:fake{n}"),
             comment: comment.to_string(),
             kind: "ED25519".into(),
+            accounts: vec!["root".into()],
         });
     }
 
@@ -908,10 +916,22 @@ impl Platform for FakePlatform {
         self.record(format!("ufw_apply {}", allow.join(" ")))?;
         let rules: Vec<FirewallRule> = allow
             .iter()
-            .map(|port| FirewallRule {
-                port: port.to_string(),
-                action: "allow".into(),
-                from: "Anywhere".into(),
+            .map(|spec| {
+                let (port, protocol) = match spec.split_once('/') {
+                    Some((port, protocol)) => (port, Some(protocol.to_string())),
+                    None => (*spec, None),
+                };
+                FirewallRule {
+                    port: port.to_string(),
+                    protocol,
+                    destination: None,
+                    from: "Anywhere".into(),
+                    action: RuleAction::Allow,
+                    direction: Direction::In,
+                    ip: IpVersion::Both,
+                    note: None,
+                    log: None,
+                }
             })
             .collect();
         let mut inner = self.inner.lock().unwrap();
@@ -920,6 +940,61 @@ impl Platform for FakePlatform {
         }
         inner.ufw_pending = rules;
         Ok(())
+    }
+
+    fn ufw_add(&self, rule: &FirewallRule) -> Result<(), PlatformError> {
+        let spec = match &rule.protocol {
+            Some(protocol) => format!("{}/{protocol}", rule.port),
+            None => rule.port.clone(),
+        };
+        self.record(format!("ufw_add {spec} from {}", rule.from))?;
+        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
+        let rules = match inner.ufw.as_mut() {
+            Some(active) => active,
+            None => &mut inner.ufw_pending,
+        };
+        match rules.iter_mut().find(|r| r.same_rule(rule)) {
+            Some(held) if held.ip != rule.ip => held.ip = IpVersion::Both,
+            Some(_) => {}
+            None => rules.push(rule.clone()),
+        }
+        Ok(())
+    }
+
+    fn ufw_delete(&self, rule: &FirewallRule) -> Result<(), PlatformError> {
+        let spec = match &rule.protocol {
+            Some(protocol) => format!("{}/{protocol}", rule.port),
+            None => rule.port.clone(),
+        };
+        let call = format!("ufw_delete {spec} from {}", rule.from);
+        self.record(call.clone())?;
+        let mut inner = self.inner.lock().unwrap();
+        let deleted = inner.ufw.as_mut().is_some_and(|held| {
+            let before = held.len();
+            held.retain(|r| !r.same_rule(rule));
+            held.len() < before
+        });
+        if !deleted {
+            return Err(PlatformError::Command {
+                cmd: call,
+                code: 0,
+                stderr: "Could not delete non-existent rule".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn ufw_app_ports(&self, profile: &str) -> Result<Vec<String>, PlatformError> {
+        self.record(format!("ufw_app_ports {profile}"))?;
+        match APP_PROFILES.iter().find(|(name, _)| *name == profile) {
+            Some((_, ports)) => Ok(vec![ports.to_string()]),
+            None => Err(PlatformError::Command {
+                cmd: format!("ufw app info {profile}"),
+                code: 1,
+                stderr: format!("ERROR: Could not find profile '{profile}'"),
+            }),
+        }
     }
 
     fn ufw_enable(&self) -> Result<(), PlatformError> {
@@ -1269,7 +1344,10 @@ mod tests {
         p.ufw_enable().unwrap();
         let rules = p.ufw_status().unwrap().unwrap();
         assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0].port, "2222/tcp");
+        assert_eq!(
+            (rules[0].port.as_str(), rules[0].protocol.as_deref()),
+            ("2222", Some("tcp"))
+        );
         assert!(p.calls().contains(&"ufw_apply 2222/tcp 80/tcp".to_string()));
         p.iptables_restore("*filter\nCOMMIT\n").unwrap();
         p.iptables_flush().unwrap();

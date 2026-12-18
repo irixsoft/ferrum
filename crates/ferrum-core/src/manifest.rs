@@ -92,11 +92,109 @@ pub struct Manifest {
     pub database: Option<DatabaseSpec>,
     pub redis: Option<RedisSpec>,
     pub env: Option<Vec<EnvRequirement>>,
+    #[serde(skip)]
+    pub record: FileRecord,
 }
 
 impl Manifest {
     pub fn states_processes(&self) -> bool {
         !self.processes.is_empty()
+    }
+}
+
+/// The keys the ferrum.toml Ferrum read last stated, with their values as read; `{}` when it
+/// stated none of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migrate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub processes: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paths: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub packages: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub required_variables: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_limit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKey {
+    Runtime,
+    Version,
+    Install,
+    Build,
+    Migrate,
+    Start,
+    Processes,
+    Paths,
+    Packages,
+    RequiredVariables,
+    UploadLimit,
+}
+
+impl FileKey {
+    pub const ALL: [FileKey; 11] = [
+        Self::Runtime,
+        Self::Version,
+        Self::Install,
+        Self::Build,
+        Self::Migrate,
+        Self::Start,
+        Self::Processes,
+        Self::Paths,
+        Self::Packages,
+        Self::RequiredVariables,
+        Self::UploadLimit,
+    ];
+}
+
+impl FileRecord {
+    /// Read from the file as written: a top-level `start` is noted as itself, not as the `web`
+    /// process it becomes.
+    pub fn of(t: &FerrumToml) -> Self {
+        Self {
+            runtime: t.runtime,
+            version: t.version.clone(),
+            install: t.install.clone(),
+            build: t.build.clone(),
+            migrate: t.migrate.clone(),
+            start: t.start.clone(),
+            processes: !t.processes.is_empty(),
+            paths: t.processes.values().any(|p| p.path.is_some()),
+            packages: t.packages.is_some(),
+            required_variables: t.env.is_some(),
+            upload_limit: None,
+        }
+    }
+
+    pub fn states(&self, key: FileKey) -> bool {
+        match key {
+            FileKey::Runtime => self.runtime.is_some(),
+            FileKey::Version => self.version.is_some(),
+            FileKey::Install => self.install.is_some(),
+            FileKey::Build => self.build.is_some(),
+            FileKey::Migrate => self.migrate.is_some(),
+            FileKey::Start => self.start.is_some(),
+            FileKey::Processes => self.processes,
+            FileKey::Paths => self.paths,
+            FileKey::Packages => self.packages,
+            FileKey::RequiredVariables => self.required_variables,
+            FileKey::UploadLimit => self.upload_limit.is_some(),
+        }
     }
 }
 
@@ -154,6 +252,7 @@ pub fn from_toml(t: &FerrumToml) -> Result<Manifest, String> {
         database: t.database.clone(),
         redis: t.redis.clone(),
         env,
+        record: FileRecord::of(t),
     })
 }
 
@@ -516,6 +615,42 @@ optional = true
             m.routes[0].process, "admin",
             "the first port process takes /"
         );
+    }
+
+    #[test]
+    fn the_record_notes_only_the_keys_the_file_stated() {
+        let record = |text: &str| from_toml(&parse_toml(text).unwrap()).unwrap().record;
+        let runtime_only = record("runtime = \"bun\"\n");
+        let stated: Vec<FileKey> = FileKey::ALL
+            .into_iter()
+            .filter(|k| runtime_only.states(*k))
+            .collect();
+        assert_eq!(stated, [FileKey::Runtime]);
+        assert_eq!(runtime_only.runtime, Some(RuntimeKind::Bun));
+        assert_eq!(
+            serde_json::to_value(&runtime_only).unwrap(),
+            serde_json::json!({ "runtime": "bun" })
+        );
+        assert_eq!(
+            serde_json::to_value(record("health_path = \"/up\"\n")).unwrap(),
+            serde_json::json!({}),
+            "a file stating none of the keys records nothing"
+        );
+
+        let table = record("[processes.web]\nstart = \"bun run start\"\n");
+        assert!(table.states(FileKey::Processes));
+        assert!(!table.states(FileKey::Paths));
+        assert!(!table.states(FileKey::Start));
+    }
+
+    #[test]
+    fn a_top_level_start_is_recorded_as_start_and_not_as_processes() {
+        let r = from_toml(&parse_toml("start = \"bun run src/main.ts\"\n").unwrap())
+            .unwrap()
+            .record;
+        assert_eq!(r.start.as_deref(), Some("bun run src/main.ts"));
+        assert!(!r.states(FileKey::Processes));
+        assert!(!r.states(FileKey::Paths));
     }
 
     #[test]

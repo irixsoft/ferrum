@@ -1,6 +1,7 @@
 use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::AppState;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State as Extract};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get};
@@ -8,6 +9,7 @@ use ferrum_core::apps::domains::{self, DomainChange, NewDomain};
 use ferrum_core::apps::{self, App, AppChanges, AppError, NewApp, env, packages, provision};
 use ferrum_core::deploy::{self, Outcome, maintenance, releases};
 use ferrum_core::detect::{self, DetectError, Detected};
+use ferrum_core::manifest::{self, FileRecord, TOML_NAME};
 use ferrum_core::redis::{self, RedisError};
 use ferrum_core::runtime::toolchain;
 use ferrum_core::{certs, github, metrics, postgres};
@@ -158,10 +160,36 @@ async fn inspect(
     })
 }
 
+/// What the tag's ferrum.toml states, `{}` when the tag has none and `None` when it could not
+/// be read.
+async fn record_at_tag(app: &AppState, new: &NewApp) -> Option<FileRecord> {
+    let root = new.root.trim_matches('/');
+    let path = match root {
+        "" => TOML_NAME.to_string(),
+        _ => format!("{root}/{TOML_NAME}"),
+    };
+    let read = app
+        .github
+        .file(&app.db, &new.repository, &new.git_ref, &path)
+        .await;
+    match read.map(|text| text.map(|t| manifest::parse_toml(&t))) {
+        Ok(None) => Some(FileRecord::default()),
+        Ok(Some(Ok(toml))) => Some(FileRecord::of(&toml)),
+        Ok(Some(Err(e))) => {
+            tracing::warn!(app = %new.slug, error = %e, "the tag's ferrum.toml could not be read");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(app = %new.slug, error = %e, "reading the tag's ferrum.toml");
+            None
+        }
+    }
+}
+
 async fn create(
     Extract(app): Extract<AppState>,
     _: Caller,
-    Json(new): Json<NewApp>,
+    Json(mut new): Json<NewApp>,
 ) -> ApiResult<(StatusCode, Json<apps::App>)> {
     apps::validate(&new).map_err(|e| app_error(e.into()))?;
     if toolchain::find(&app.db, new.toolchain, &new.runtime_version)
@@ -172,6 +200,9 @@ async fn create(
             "{} {} is not installed yet.",
             new.toolchain, new.runtime_version
         )));
+    }
+    if new.follow_repo_file {
+        new.file_record = record_at_tag(&app, &new).await;
     }
 
     let preexisting = packages::install(app.platform.as_ref(), &new.packages)
@@ -307,9 +338,10 @@ async fn change_domain(
 
 async fn remove_domain(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path((slug, domain)): Path<(String, String)>,
 ) -> ApiResult<Json<App>> {
+    caller.person()?;
     let found = find(&app, &slug).await?;
     let list = domains::remove(&found.domains, &domain).map_err(|e| app_error(e.into()))?;
     Ok(Json(apply_domains(&app, &slug, list).await?))
@@ -426,9 +458,10 @@ async fn set_labels(
 
 async fn unlink_database(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path((slug, name)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let found = find(&app, &slug).await?;
     let done = postgres::unlink(&app.db, &found.id, &name)
         .await
@@ -470,9 +503,10 @@ async fn request_redis(
 
 async fn release_redis(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(slug): Path<String>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let found = find(&app, &slug).await?;
     if !redis::release(&app.db, app.platform.as_ref(), &found).await? {
         return Err(ApiError::not_found(format!(
@@ -485,10 +519,20 @@ async fn release_redis(
 
 async fn update(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(slug): Path<String>,
     Json(changes): Json<AppChanges>,
 ) -> ApiResult<Json<apps::App>> {
+    if let Some(list) = &changes.domains {
+        let found = find(&app, &slug).await?;
+        if found
+            .domains
+            .iter()
+            .any(|d| !list.iter().any(|n| n.domain == d.domain))
+        {
+            caller.person()?;
+        }
+    }
     Ok(Json(apply(&app, &slug, changes).await?))
 }
 
@@ -553,10 +597,12 @@ pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> Ap
 
 async fn remove(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(slug): Path<String>,
-    Json(body): Json<Deletion>,
+    body: Result<Json<Deletion>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
+    let Json(body) = body?;
     let found = find(&app, &slug).await?;
     if body.name.trim() != found.name {
         return Err(ApiError::bad_request(

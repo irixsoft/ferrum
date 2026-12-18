@@ -270,9 +270,18 @@ pub async fn remove(
     platform
         .postgres_sql(&db.name, &sql::drop_role(&target.name, &db.role))
         .map_err(host_error)?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query!(
+        "DELETE FROM connection_readings WHERE database_id = ? AND role = ?",
+        db.id,
+        target.name
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query!("DELETE FROM database_roles WHERE id = ?", target.id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 

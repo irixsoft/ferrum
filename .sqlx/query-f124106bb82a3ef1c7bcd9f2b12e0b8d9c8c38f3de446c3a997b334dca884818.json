@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO connection_readings (at, database_id, role, busy, idle) VALUES (?, ?, ?, 0, 0)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "f124106bb82a3ef1c7bcd9f2b12e0b8d9c8c38f3de446c3a997b334dca884818"
+}
