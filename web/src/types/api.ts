@@ -168,6 +168,8 @@ export interface App {
   routes: Route[];
   packages: string[];
   domains: Domain[];
+  /** The keys the ferrum.toml Ferrum read last stated; null until a file is first read. */
+  file_record: FileRecord | null;
   current_release_id: string | null;
   status: AppStatus;
   /** No deploy has ever gone live, so there is no unit to restart. */
@@ -175,6 +177,22 @@ export interface App {
   created_at: string;
   updated_at: string;
 }
+
+export interface FileRecord {
+  runtime?: Runtime;
+  version?: string;
+  install?: string;
+  build?: string;
+  migrate?: string;
+  start?: string;
+  upload_limit?: string;
+  processes?: boolean;
+  paths?: boolean;
+  packages?: boolean;
+  required_variables?: boolean;
+}
+
+export type FileKey = keyof FileRecord;
 
 /** A key the app has set, or one ferrum.toml names that nothing has set yet. */
 export interface EnvEntry {
@@ -279,6 +297,8 @@ export interface DatabaseSpec {
 
 /** What the repo's ferrum.toml says about the app's shape; `null` where the file is silent. */
 export interface Manifest {
+  runtime: Runtime | null;
+  version: string | null;
   processes: ProcessInput[];
   routes: RouteInput[];
   commands: Commands;
