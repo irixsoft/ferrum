@@ -732,3 +732,36 @@ async fn edit_nginx_directives_refuses_a_directive_that_reaches_the_host() {
         "{calls:#?}"
     );
 }
+
+#[tokio::test]
+async fn adjust_resource_limits_changes_memory_when_processes_are_locked() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    github.serve_repo(
+        "irixsoft/ledger",
+        &[(
+            "ferrum.toml",
+            "[processes.web]\nstart = \"bun run start\"\n",
+        )],
+    );
+    let mut body: Value = serde_json::from_str(&support::new_app_json("ledger")).unwrap();
+    body["follow_repo_file"] = true.into();
+    let created = h.create_app_from(&body.to_string(), &cookie).await;
+    assert_eq!(created["file_record"], json!({ "processes": true }));
+
+    let token = h.machine_token(false).await;
+    let res = call(
+        &h,
+        &token,
+        "adjust_resource_limits",
+        json!({ "slug": "ledger", "memory_mb": 1024 }),
+    )
+    .await;
+    assert!(res["isError"] != true, "{res}");
+    assert_eq!(res["structuredContent"]["processes"][0]["memory_mb"], 1024);
+    assert!(
+        h.platform
+            .written(UNIT)
+            .unwrap()
+            .contains("MemoryMax=1024M")
+    );
+}
