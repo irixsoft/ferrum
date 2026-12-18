@@ -32,6 +32,14 @@ impl RuntimeKind {
         }
     }
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Node => "Node",
+            Self::Bun => "Bun",
+            Self::Dotnet => ".NET",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
     }

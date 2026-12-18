@@ -101,6 +101,12 @@ async fn install(
             "{version} is not a full {kind} version."
         )));
     }
+    if toolchain::find(&app.db, kind, &version).await?.is_some() {
+        return Err(ApiError::conflict(format!(
+            "{} {version} is already installed.",
+            kind.label()
+        )));
+    }
     let target = Target::of(app.platform.as_ref())?;
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
