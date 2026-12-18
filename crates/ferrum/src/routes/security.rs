@@ -152,10 +152,11 @@ async fn enable_fail2ban(
     caller: Caller,
 ) -> ApiResult<(StatusCode, Json<View>)> {
     caller.person()?;
+    let settings = bans::settings(&app.db).await?;
     let allowlist = bans::allowlist(&app.db).await?;
     let platform = app.platform.clone();
     start(&app, Job::Fail2ban, "fail2ban", move || {
-        bans::enable(platform.as_ref(), &allowlist)
+        bans::enable(platform.as_ref(), &settings, &allowlist)
     })?;
     accepted(&app).await
 }

@@ -313,6 +313,9 @@ pub async fn serve(data_dir: &Path) -> anyhow::Result<()> {
     if let Err(e) = ferrum_core::apps::fill_file_records(&state, deps.platform.as_ref()).await {
         tracing::warn!(error = %e, "recording what each app's ferrum.toml states");
     }
+    if let Err(e) = ferrum_core::security::bans::start(&state, deps.platform.as_ref()).await {
+        tracing::warn!(error = %e, "refreshing fail2ban at start");
+    }
     let app_state = AppState::new(state.clone(), deps);
     ferrum_core::certs::spawn_sweeper(
         state.clone(),

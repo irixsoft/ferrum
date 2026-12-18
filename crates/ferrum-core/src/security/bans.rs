@@ -1,9 +1,14 @@
-use super::{Bans, SecurityError, sshd_or_default};
+use super::{Bans, SecurityError, read_sshd, sshd_or_default};
 use crate::state::State;
-use ferrum_platform::ubuntu::{FAIL2BAN_JAIL_LOCAL, FAIL2BAN_UNIT, NGINX_LOG_DIR};
-use ferrum_platform::{Ban, Platform, ServiceAction};
+use ferrum_platform::ubuntu::{
+    FAIL2BAN_JAIL_LOCAL, FAIL2BAN_PURGE_LOCAL, FAIL2BAN_UNIT, NGINX_LOG_DIR,
+};
+use ferrum_platform::{Ban, Platform, PlatformError, ServiceAction};
+use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 pub const JAILS: [&str; 4] = [
     "sshd",
@@ -11,28 +16,161 @@ pub const JAILS: [&str; 4] = [
     "nginx-botsearch",
     "nginx-limit-req",
 ];
+pub const SETTINGS_KEY: &str = "security.fail2ban";
 const ALWAYS_IGNORED: &str = "127.0.0.1/8 ::1";
 const ALLOWLIST_KEY: &str = "security.allowlist";
+const PURGE_LOCAL: &str = "[Definition]\ndbpurgeage = 1w\n";
 
-/// The sshd jail reads the journal: Ubuntu 24.04 ships no `auth.log`. The nginx jails read
-/// every error log, the global one and the per-app ones alike.
-pub fn jail_local(ssh_port: u16, allowlist: &[String]) -> String {
+/// Serializes jail-file writes so check-and-restore never races another write.
+static WRITES: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Failures(u8);
+
+impl Failures {
+    pub const MIN: u8 = 1;
+    pub const MAX: u8 = 20;
+
+    pub const fn new(value: u8) -> Option<Self> {
+        if value >= Self::MIN && value <= Self::MAX {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for Failures {
+    fn default() -> Self {
+        Self(3)
+    }
+}
+
+impl fmt::Display for Failures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Failures {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = u8::deserialize(deserializer)?;
+        Self::new(value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "failures must be between {} and {}",
+                Self::MIN,
+                Self::MAX
+            ))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Window {
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "10m")]
+    TenMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+    #[serde(rename = "1d")]
+    OneDay,
+}
+
+impl Window {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveMinutes => "5m",
+            Self::TenMinutes => "10m",
+            Self::OneHour => "1h",
+            Self::OneDay => "1d",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FirstBan {
+    #[serde(rename = "10m")]
+    TenMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+    #[serde(rename = "1d")]
+    OneDay,
+    #[serde(rename = "1w")]
+    OneWeek,
+}
+
+impl FirstBan {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TenMinutes => "10m",
+            Self::OneHour => "1h",
+            Self::OneDay => "1d",
+            Self::OneWeek => "1w",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub failures: Failures,
+    pub window: Window,
+    pub first_ban: FirstBan,
+    pub repeat_offenders: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            failures: Failures::default(),
+            window: Window::TenMinutes,
+            first_ban: FirstBan::OneHour,
+            repeat_offenders: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Applied {
+    pub changed: bool,
+}
+
+pub fn jail_local(settings: &Settings, allowlist: &[String], ssh_port: u16) -> String {
     let mut ignore = ALWAYS_IGNORED.to_string();
     for ip in allowlist {
         ignore.push(' ');
         ignore.push_str(ip);
     }
-    let mut out =
-        format!("[DEFAULT]\nignoreip = {ignore}\nbantime = 1h\nfindtime = 10m\nmaxretry = 5\n\n");
+    let mut out = format!(
+        "[DEFAULT]\nignoreip = {ignore}\nbantime = {}\nfindtime = {}\nmaxretry = {}\n",
+        settings.first_ban.as_str(),
+        settings.window.as_str(),
+        settings.failures,
+    );
+    if settings.repeat_offenders {
+        out.push_str("bantime.increment = true\nbantime.factor = 1\nbantime.maxtime = 1w\n");
+    }
     out.push_str(&format!(
-        "[sshd]\nenabled = true\nport = {ssh_port}\nbackend = systemd\n"
+        "\n[sshd]\nenabled = true\nport = {ssh_port}\nbackend = systemd\n"
     ));
     for jail in &JAILS[1..] {
         out.push_str(&format!(
-            "\n[{jail}]\nenabled = true\nlogpath = {NGINX_LOG_DIR}/*error.log\n"
+            "\n[{jail}]\nenabled = true\nbackend = auto\nlogpath = {NGINX_LOG_DIR}/*error.log\n"
         ));
     }
     out
+}
+
+pub async fn settings(state: &State) -> anyhow::Result<Settings> {
+    match state.get_setting(SETTINGS_KEY).await? {
+        Some(raw) => Ok(serde_json::from_str(&raw)?),
+        None => Ok(Settings::default()),
+    }
 }
 
 pub async fn allowlist(state: &State) -> anyhow::Result<Vec<String>> {
@@ -45,23 +183,150 @@ pub async fn allowlist(state: &State) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-fn write_config(platform: &dyn Platform, allowlist: &[String]) -> anyhow::Result<()> {
+pub fn apply(
+    platform: &dyn Platform,
+    settings: &Settings,
+    allowlist: &[String],
+) -> anyhow::Result<Applied> {
     let sshd = sshd_or_default(platform);
-    platform.write_file(
-        Path::new(FAIL2BAN_JAIL_LOCAL),
-        &jail_local(sshd.port, allowlist),
-        0o644,
-    )?;
+    apply_with_port(platform, settings, allowlist, sshd.port)
+}
+
+fn apply_with_port(
+    platform: &dyn Platform,
+    settings: &Settings,
+    allowlist: &[String],
+    ssh_port: u16,
+) -> anyhow::Result<Applied> {
+    let _write = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    let jail_path = Path::new(FAIL2BAN_JAIL_LOCAL);
+    let purge_path = Path::new(FAIL2BAN_PURGE_LOCAL);
+    let previous_jail = platform.read_file(jail_path)?;
+    let previous_purge = platform.read_file(purge_path)?;
+    let jail = jail_local(settings, allowlist, ssh_port);
+    let jail_changed = previous_jail.as_deref() != Some(jail.as_str());
+    let purge_changed = previous_purge.as_deref() != Some(PURGE_LOCAL);
+    let changed = jail_changed || purge_changed;
+    platform.write_file(jail_path, &jail, 0o644)?;
+    if let Err(e) = platform.write_file(purge_path, PURGE_LOCAL, 0o644) {
+        if jail_changed {
+            let _ = restore_file(platform, jail_path, previous_jail.as_deref());
+        }
+        return Err(e.into());
+    }
+    if let Err(e) = platform.fail2ban_check() {
+        if jail_changed {
+            restore_file(platform, jail_path, previous_jail.as_deref())?;
+        }
+        if purge_changed {
+            restore_file(platform, purge_path, previous_purge.as_deref())?;
+        }
+        return Err(refused(e).into());
+    }
+    if changed && platform.service_is_active(FAIL2BAN_UNIT) {
+        platform.service(ServiceAction::Reload, FAIL2BAN_UNIT)?;
+    }
+    Ok(Applied { changed })
+}
+
+fn restore_file(
+    platform: &dyn Platform,
+    path: &Path,
+    previous: Option<&str>,
+) -> Result<(), PlatformError> {
+    match previous {
+        Some(old) => platform.write_file(path, old, 0o644),
+        None => platform.remove_file(path),
+    }
+}
+
+fn refused(e: PlatformError) -> SecurityError {
+    let said = match &e {
+        PlatformError::Command { stderr, .. } => stderr.trim(),
+        PlatformError::Io(_) => "",
+    };
+    SecurityError::Host(if said.is_empty() {
+        e.to_string()
+    } else {
+        said.to_string()
+    })
+}
+
+fn sshd_jail_port(text: &str) -> Option<u16> {
+    let mut in_sshd = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_sshd = line == "[sshd]";
+            continue;
+        }
+        if !in_sshd || line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "port"
+        {
+            let value = value.split(['#', ';']).next().unwrap_or("").trim();
+            return value.parse().ok();
+        }
+    }
+    None
+}
+
+pub async fn start(state: &State, platform: &dyn Platform) -> anyhow::Result<()> {
+    if !platform.service_is_active(FAIL2BAN_UNIT) {
+        return Ok(());
+    }
+    let current = settings(state).await?;
+    let list = allowlist(state).await?;
+    match apply(platform, &current, &list) {
+        Ok(applied) => {
+            if applied.changed {
+                tracing::info!("fail2ban jail file refreshed");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "refreshing the fail2ban jail file");
+            return Ok(());
+        }
+    }
+    if let Some(sshd) = read_sshd(platform) {
+        sync_ssh_port(state, platform, sshd.port).await?;
+    }
     Ok(())
 }
 
-/// Synchronous so a caller can put the apt run on a blocking thread; read the allowlist first.
-pub fn enable(platform: &dyn Platform, allowlist: &[String]) -> anyhow::Result<()> {
+pub(super) async fn sync_ssh_port(
+    state: &State,
+    platform: &dyn Platform,
+    ssh_port: u16,
+) -> anyhow::Result<()> {
+    if !platform.service_is_active(FAIL2BAN_UNIT) {
+        return Ok(());
+    }
+    let Some(text) = platform.read_file(Path::new(FAIL2BAN_JAIL_LOCAL))? else {
+        return Ok(());
+    };
+    if sshd_jail_port(&text) == Some(ssh_port) {
+        return Ok(());
+    }
+    let current = settings(state).await?;
+    let list = allowlist(state).await?;
+    if let Err(e) = apply_with_port(platform, &current, &list, ssh_port) {
+        tracing::warn!(error = %e, "updating the fail2ban sshd port");
+    }
+    Ok(())
+}
+
+/// Synchronous so a caller can put apt on a blocking thread; read settings and allowlist first.
+pub fn enable(
+    platform: &dyn Platform,
+    settings: &Settings,
+    allowlist: &[String],
+) -> anyhow::Result<()> {
     platform.install_packages(&[FAIL2BAN_UNIT])?;
-    write_config(platform, allowlist)?;
-    if platform.service_is_active(FAIL2BAN_UNIT) {
-        platform.service(ServiceAction::Reload, FAIL2BAN_UNIT)?;
-    } else {
+    apply(platform, settings, allowlist)?;
+    if !platform.service_is_active(FAIL2BAN_UNIT) {
         platform.service(ServiceAction::EnableNow, FAIL2BAN_UNIT)?;
     }
     Ok(())
@@ -113,13 +378,14 @@ pub async fn allow(state: &State, platform: &dyn Platform, ip: &str) -> anyhow::
         .map_err(|_| SecurityError::BadAddress(ip.to_string()))?;
     let mut list = allowlist(state).await?;
     let entry = address.to_string();
-    if !list.contains(&entry) {
+    let added = !list.contains(&entry);
+    if added {
         list.push(entry);
-        state.set_setting(ALLOWLIST_KEY, &list.join(" ")).await?;
     }
-    write_config(platform, &list)?;
-    if platform.service_is_active(FAIL2BAN_UNIT) {
-        platform.service(ServiceAction::Reload, FAIL2BAN_UNIT)?;
+    let current = settings(state).await?;
+    apply(platform, &current, &list)?;
+    if added {
+        state.set_setting(ALLOWLIST_KEY, &list.join(" ")).await?;
     }
     Ok(())
 }
@@ -132,21 +398,251 @@ mod tests {
 
     #[test]
     fn the_jail_file_names_the_four_jails_the_ssh_port_and_the_journal() {
-        let text = jail_local(2222, &["203.0.113.9".into()]);
-        for jail in JAILS {
-            assert!(
-                text.contains(&format!("[{jail}]\nenabled = true\n")),
-                "{text}"
-            );
-        }
-        assert!(text.contains("ignoreip = 127.0.0.1/8 ::1 203.0.113.9\n"));
-        assert!(text.contains("[sshd]\nenabled = true\nport = 2222\nbackend = systemd\n"));
-        assert_eq!(text.matches("backend = systemd").count(), 1);
+        let expected = "\
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1 203.0.113.9
+bantime = 1h
+findtime = 10m
+maxretry = 3
+bantime.increment = true
+bantime.factor = 1
+bantime.maxtime = 1w
+
+[sshd]
+enabled = true
+port = 22
+backend = systemd
+
+[nginx-http-auth]
+enabled = true
+backend = auto
+logpath = /var/log/nginx/*error.log
+
+[nginx-botsearch]
+enabled = true
+backend = auto
+logpath = /var/log/nginx/*error.log
+
+[nginx-limit-req]
+enabled = true
+backend = auto
+logpath = /var/log/nginx/*error.log
+";
         assert_eq!(
-            text.matches("logpath = /var/log/nginx/*error.log").count(),
-            3
+            jail_local(&Settings::default(), &["203.0.113.9".into()], 22),
+            expected
         );
-        assert!(jail_local(22, &[]).contains("ignoreip = 127.0.0.1/8 ::1\n"));
+        assert!(jail_local(&Settings::default(), &[], 22).contains("ignoreip = 127.0.0.1/8 ::1\n"));
+    }
+
+    #[test]
+    fn turning_repeat_offenders_off_omits_all_bantime_increment_lines() {
+        let text = jail_local(
+            &Settings {
+                repeat_offenders: false,
+                ..Settings::default()
+            },
+            &[],
+            22,
+        );
+        assert!(!text.contains("bantime.increment"), "{text}");
+        assert!(!text.contains("bantime.factor"), "{text}");
+        assert!(!text.contains("bantime.maxtime"), "{text}");
+        assert!(text.contains("bantime = 1h\n"), "{text}");
+    }
+
+    #[test]
+    fn custom_settings_write_matching_maxretry_findtime_and_bantime() {
+        let text = jail_local(
+            &Settings {
+                failures: Failures::new(5).unwrap(),
+                window: Window::OneHour,
+                first_ban: FirstBan::OneDay,
+                repeat_offenders: true,
+            },
+            &[],
+            22,
+        );
+        assert!(text.contains("maxretry = 5\n"), "{text}");
+        assert!(text.contains("findtime = 1h\n"), "{text}");
+        assert!(text.contains("bantime = 1d\n"), "{text}");
+    }
+
+    #[test]
+    fn failures_deserializes_within_range_and_refuses_outside_it() {
+        assert_eq!(serde_json::from_str::<Failures>("1").unwrap().get(), 1);
+        assert_eq!(serde_json::from_str::<Failures>("20").unwrap().get(), 20);
+        assert!(serde_json::from_str::<Failures>("0").is_err());
+        assert!(serde_json::from_str::<Failures>("21").is_err());
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert_eq!(
+            json,
+            r#"{"failures":3,"window":"10m","first_ban":"1h","repeat_offenders":true}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Settings>(&json).unwrap(),
+            Settings::default()
+        );
+    }
+
+    #[test]
+    fn a_failed_check_restores_the_previous_jail_file_and_skips_reload() {
+        let p = FakePlatform::new();
+        p.set_active(FAIL2BAN_UNIT);
+        let previous = "[DEFAULT]\nmaxretry = 5\n";
+        p.write_file(Path::new(FAIL2BAN_JAIL_LOCAL), previous, 0o644)
+            .unwrap();
+        p.fail_next("fail2ban_check");
+
+        let err = apply(&p, &Settings::default(), &[]).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<SecurityError>(),
+            Some(SecurityError::Host(_))
+        ));
+        assert_eq!(err.to_string(), "The host refused: scripted failure");
+        assert_eq!(p.written(FAIL2BAN_JAIL_LOCAL).as_deref(), Some(previous));
+        assert!(p.written(FAIL2BAN_PURGE_LOCAL).is_none());
+        assert!(p.calls_matching("service reload").is_empty());
+    }
+
+    #[test]
+    fn applying_unchanged_files_skips_reload_and_changing_purge_file_reloads() {
+        let p = FakePlatform::new();
+        p.set_active(FAIL2BAN_UNIT);
+
+        let first = apply(&p, &Settings::default(), &[]).unwrap();
+        assert!(first.changed);
+        assert_eq!(
+            p.written(FAIL2BAN_PURGE_LOCAL).as_deref(),
+            Some(PURGE_LOCAL)
+        );
+        assert_eq!(p.calls_matching("service reload fail2ban").len(), 1);
+
+        let second = apply(&p, &Settings::default(), &[]).unwrap();
+        assert!(!second.changed);
+        assert_eq!(p.calls_matching("service reload fail2ban").len(), 1);
+
+        p.write_file(
+            Path::new(FAIL2BAN_PURGE_LOCAL),
+            "[Definition]\ndbpurgeage = 1d\n",
+            0o644,
+        )
+        .unwrap();
+        let third = apply(&p, &Settings::default(), &[]).unwrap();
+        assert!(third.changed);
+        assert_eq!(
+            p.written(FAIL2BAN_PURGE_LOCAL).as_deref(),
+            Some(PURGE_LOCAL)
+        );
+        assert_eq!(p.calls_matching("service reload fail2ban").len(), 2);
+    }
+
+    #[test]
+    fn enabling_installed_but_inactive_fail2ban_writes_and_starts_without_reloading() {
+        let p = FakePlatform::new();
+        p.answer_installed(&[FAIL2BAN_UNIT]);
+
+        enable(&p, &Settings::default(), &[]).unwrap();
+
+        let calls = p.calls();
+        let wrote = calls
+            .iter()
+            .position(|c| c == "write_file /etc/fail2ban/jail.d/ferrum.local 644")
+            .unwrap();
+        let checked = calls.iter().position(|c| c == "fail2ban_check").unwrap();
+        let started = calls
+            .iter()
+            .position(|c| c == "service enable-now fail2ban")
+            .unwrap();
+        assert!(wrote < checked && checked < started, "{calls:#?}");
+        assert_eq!(
+            p.written(FAIL2BAN_JAIL_LOCAL).as_deref(),
+            Some(jail_local(&Settings::default(), &[], 22).as_str())
+        );
+        assert_eq!(
+            p.written(FAIL2BAN_PURGE_LOCAL).as_deref(),
+            Some(PURGE_LOCAL)
+        );
+        assert!(p.service_is_active(FAIL2BAN_UNIT));
+        assert!(p.calls_matching("service reload").is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_rewrites_an_older_jail_file_when_active_and_skips_when_off() {
+        let (_d, state) = state().await;
+        let off = FakePlatform::new();
+        start(&state, &off).await.unwrap();
+        assert!(off.written(FAIL2BAN_JAIL_LOCAL).is_none());
+        assert!(off.written(FAIL2BAN_PURGE_LOCAL).is_none());
+        assert!(off.calls_matching("service").is_empty());
+
+        let on = FakePlatform::new();
+        on.set_active(FAIL2BAN_UNIT);
+        on.write_file(
+            Path::new(FAIL2BAN_JAIL_LOCAL),
+            "[DEFAULT]\nignoreip = 127.0.0.1/8 ::1\nbantime = 1h\nfindtime = 10m\nmaxretry = 5\n\n[sshd]\nenabled = true\nport = 22\nbackend = systemd\n",
+            0o644,
+        )
+        .unwrap();
+        start(&state, &on).await.unwrap();
+        assert_eq!(
+            on.written(FAIL2BAN_JAIL_LOCAL).as_deref(),
+            Some(jail_local(&Settings::default(), &[], 22).as_str())
+        );
+        assert_eq!(
+            on.written(FAIL2BAN_PURGE_LOCAL).as_deref(),
+            Some(PURGE_LOCAL)
+        );
+        assert_eq!(on.calls_matching("service reload fail2ban").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn start_keeps_the_previous_jail_file_and_succeeds_when_the_check_fails() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        p.set_active(FAIL2BAN_UNIT);
+        let older = "[DEFAULT]\nignoreip = 127.0.0.1/8 ::1\nbantime = 1h\nfindtime = 10m\nmaxretry = 5\n\n[sshd]\nenabled = true\nport = 22\nbackend = systemd\n";
+        p.write_file(Path::new(FAIL2BAN_JAIL_LOCAL), older, 0o644)
+            .unwrap();
+        p.fail_next("fail2ban_check");
+
+        start(&state, &p).await.unwrap();
+        assert_eq!(p.written(FAIL2BAN_JAIL_LOCAL).as_deref(), Some(older));
+        assert!(p.calls_matching("service reload").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_security_read_updates_the_sshd_jail_port_when_active_and_skips_when_off() {
+        let (_d, state) = state().await;
+        let on = FakePlatform::new();
+        on.set_active(FAIL2BAN_UNIT);
+        apply(&on, &Settings::default(), &[]).unwrap();
+        assert_eq!(on.calls_matching("service reload fail2ban").len(), 1);
+
+        on.set_sshd(Sshd {
+            port: 2222,
+            password_auth: true,
+        });
+        crate::security::status(&state, &on).await.unwrap();
+        assert!(
+            on.written(FAIL2BAN_JAIL_LOCAL)
+                .unwrap()
+                .contains("[sshd]\nenabled = true\nport = 2222\nbackend = systemd\n")
+        );
+        assert_eq!(on.calls_matching("service reload fail2ban").len(), 2);
+
+        crate::security::status(&state, &on).await.unwrap();
+        assert_eq!(on.calls_matching("service reload fail2ban").len(), 2);
+
+        let off = FakePlatform::new();
+        off.set_sshd(Sshd {
+            port: 2222,
+            password_auth: true,
+        });
+        crate::security::status(&state, &off).await.unwrap();
+        assert!(off.written(FAIL2BAN_JAIL_LOCAL).is_none());
+        assert!(off.calls_matching("write_file").is_empty());
+        assert!(off.calls_matching("service reload").is_empty());
     }
 
     #[tokio::test]
@@ -158,7 +654,7 @@ mod tests {
             password_auth: true,
         });
         assert!(!status(&state, &p).await.unwrap().installed);
-        enable(&p, &allowlist(&state).await.unwrap()).unwrap();
+        enable(&p, &Settings::default(), &allowlist(&state).await.unwrap()).unwrap();
         let calls = p.calls();
         let install = calls
             .iter()
@@ -179,7 +675,7 @@ mod tests {
                 .contains("port = 2222")
         );
         p.set_active("fail2ban");
-        enable(&p, &[]).unwrap();
+        enable(&p, &Settings::default(), &["203.0.113.9".into()]).unwrap();
         assert!(p.calls().contains(&"service reload fail2ban".to_string()));
     }
 
