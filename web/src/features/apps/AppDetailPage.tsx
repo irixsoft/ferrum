@@ -180,7 +180,7 @@ export function AppDetailPage({ slug }: { slug: string }) {
       {tab === "deploys" && <Deploys app={app} deploys={deploys} />}
       {tab === "logs" && <LogPanel slug={app.slug} processes={app.processes} />}
       {tab === "run" && <RunPanel slug={app.slug} neverLive={app.never_live} deploying={active !== undefined} />}
-      {tab === "nginx" && <NginxPanel slug={app.slug} />}
+      {tab === "nginx" && <NginxPanel app={app} />}
     </>
   );
 }

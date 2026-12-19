@@ -1,0 +1,1 @@
+ALTER TABLE apps ADD COLUMN upload_limit TEXT NOT NULL DEFAULT '64m';
