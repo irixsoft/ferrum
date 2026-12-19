@@ -101,7 +101,7 @@ async fn install(
             "{version} is not a full {kind} version."
         )));
     }
-    if toolchain::find(&app.db, kind, &version).await?.is_some() {
+    if toolchain::present(&app.db, &app.toolchains, runtime, &version).await? {
         return Err(ApiError::conflict(format!(
             "{} {version} is already installed.",
             kind.label()

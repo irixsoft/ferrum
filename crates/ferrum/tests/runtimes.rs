@@ -58,6 +58,29 @@ async fn installing_an_installed_version_says_so_and_downloads_nothing() {
 }
 
 #[tokio::test]
+async fn a_recorded_version_whose_directory_is_gone_installs_again() {
+    let (h, cookie, downloads) = signed_in_with_downloads().await;
+    h.pretend_toolchain(RuntimeKind::Node, "22.11.0").await;
+    std::fs::remove_dir_all(h.toolchains.dir(RuntimeKind::Node, "22.11.0")).unwrap();
+    let res = h
+        .post_with_cookie("/api/runtimes/node/22.11.0", "", &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    assert!(
+        res.text.trim_end().ends_with(r#"data: {"state":"ready"}"#),
+        "{}",
+        res.text
+    );
+    assert_eq!(downloads.hits(), 1);
+    assert!(
+        h.toolchains
+            .dir(RuntimeKind::Node, "22.11.0")
+            .join("bin/node")
+            .exists()
+    );
+}
+
+#[tokio::test]
 async fn a_failed_install_streams_the_failure_and_records_nothing() {
     let (h, cookie, downloads) = signed_in_with_downloads().await;
     h.platform.fail_next("extract_tar_gz");

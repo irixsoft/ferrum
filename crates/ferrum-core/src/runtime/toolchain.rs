@@ -40,6 +40,19 @@ pub fn installing() -> Vec<Version> {
         .collect()
 }
 
+pub async fn present(
+    state: &State,
+    store: &Store,
+    runtime: &dyn Runtime,
+    version: &str,
+) -> anyhow::Result<bool> {
+    Ok(find(state, runtime.kind(), version).await?.is_some()
+        && store
+            .dir(runtime.kind(), version)
+            .join(runtime.binary())
+            .exists())
+}
+
 struct Installing(Version);
 
 impl Installing {
@@ -238,7 +251,7 @@ pub async fn ensure(
     let _held = lock(kind, version).await;
     let _installing = Installing::start(kind, version);
     let dir = store.dir(kind, version);
-    if find(state, kind, version).await?.is_some() && dir.join(runtime.binary()).exists() {
+    if present(state, store, runtime, version).await? {
         complete(platform, http, runtime, &dir, mirrors, &mut progress).await?;
         progress(Progress::Ready);
         return Ok(dir);
