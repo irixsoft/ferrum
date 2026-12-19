@@ -51,18 +51,18 @@ struct Jobs {
 }
 
 pub(crate) async fn view(app: &AppState) -> ApiResult<View> {
-    let security = security::status(&app.db, app.platform.as_ref())
-        .await
-        .map_err(security_error)?;
-    let jobs = app.hardening.lock().unwrap();
-    Ok(View {
-        security,
-        jobs: Jobs {
+    let jobs = {
+        let jobs = app.hardening.lock().unwrap();
+        Jobs {
             firewall: jobs.get(&Job::Firewall).into(),
             fail2ban: jobs.get(&Job::Fail2ban).into(),
             updates: jobs.get(&Job::Updates).into(),
-        },
-    })
+        }
+    };
+    let security = security::status(&app.db, app.platform.as_ref())
+        .await
+        .map_err(security_error)?;
+    Ok(View { security, jobs })
 }
 
 async fn status(Extract(app): Extract<AppState>, _: Caller) -> ApiResult<Json<View>> {
