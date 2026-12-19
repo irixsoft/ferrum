@@ -23,7 +23,7 @@ pub const PG_PORT: u16 = 5432;
 pub const PGDG_KEY_URL: &str = "https://www.postgresql.org/media/keys/ACCC4CF8.asc";
 pub const REDIS_SERVER: &str = "/usr/bin/redis-server";
 pub const REDIS_DISTRO_UNIT: &str = "redis-server";
-pub const REDIS_KEY_URL: &str = "https://packages.redis.io/gpg";
+pub const REDIS_KEY_URL: &str = "https://packages.redis.io/keys/deb";
 pub const GIT: &str = "/usr/bin/git";
 pub const PG_USER: &str = "postgres";
 pub const NGINX_LOG_DIR: &str = "/var/log/nginx";
@@ -70,7 +70,6 @@ const JOURNAL_FIELDS: &str = "MESSAGE,PRIORITY,__REALTIME_TIMESTAMP";
 const DEFAULT_PRIORITY: u8 = 6;
 const TAIL_BLOCK: usize = 64 * 1024;
 
-const ICU_BY_CODENAME: [(&str, &str); 2] = [("jammy", "libicu70"), ("noble", "libicu74")];
 const ICU_FALLBACK: &str = "libicu-dev";
 
 const USERDEL_MISSING: i32 = 6;
@@ -136,10 +135,8 @@ pub fn upsert_conf_line(existing: &str, key: &str, value: &str) -> String {
 
 /// Ubuntu names the ICU runtime by its major version, and .NET dies on start without it.
 pub fn icu_package(codename: &str) -> &'static str {
-    ICU_BY_CODENAME
-        .iter()
-        .find(|(name, _)| *name == codename)
-        .map(|(_, pkg)| *pkg)
+    crate::known_release(codename)
+        .map(|r| r.icu)
         .unwrap_or(ICU_FALLBACK)
 }
 
@@ -1839,6 +1836,7 @@ mod tests {
 
     #[test]
     fn icu_follows_the_release_and_falls_back_to_the_dev_package() {
+        assert_eq!(icu_package("resolute"), "libicu78");
         assert_eq!(icu_package("noble"), "libicu74");
         assert_eq!(icu_package("jammy"), "libicu70");
         assert_eq!(icu_package("plucky"), "libicu-dev");

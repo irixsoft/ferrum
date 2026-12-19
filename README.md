@@ -9,7 +9,7 @@
 GitHub → build → nginx → certificate → PostgreSQL → Redis — no glue, no YAML, no agent to babysit.
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
-[![Platform: Ubuntu](https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%20·%20x86__64%20%7C%20arm64-lightgrey.svg)](https://github.com/irixsoft/ferrum/releases)
+[![Platform: Ubuntu](https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%20%7C%2026.04%20·%20x86__64%20%7C%20arm64-lightgrey.svg)](https://github.com/irixsoft/ferrum/releases)
 [![Release](https://img.shields.io/github/v/release/irixsoft/ferrum)](https://github.com/irixsoft/ferrum/releases)
 
 [Install](#install) · [What a repository needs](#what-a-repository-needs) · [What you get](#what-you-get) · [CLI](#cli-reference)
@@ -31,7 +31,7 @@ Published by [irixsoft.com](https://irixsoft.com).
 
 ## Install
 
-On a fresh Ubuntu 22.04 or 24.04 server, x86_64 or arm64:
+On a fresh Ubuntu 22.04, 24.04 or 26.04 server, x86_64 or arm64:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/irixsoft/ferrum/main/install.sh | sudo sh
@@ -59,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/irixsoft/ferrum/main/install.sh | s
 
 | Requirement | Detail |
 | --- | --- |
-| **A server** | Ubuntu 22.04 or 24.04, x86_64 or arm64, that is yours alone. Ferrum runs as root and owns nginx on it. |
+| **A server** | Ubuntu 22.04, 24.04 or 26.04, x86_64 or arm64, that is yours alone. Ferrum runs as root and owns nginx on it. |
 | **A hostname** | An A record for the panel, such as `panel.example.com`, pointing at the server's public IP. Setup prints it. |
 | **Open ports** | 22 for SSH, 80 and 443 for the panel and your apps. Nothing else. |
 | **A GitHub account** | Ferrum creates a private GitHub App in it, with read access only to the repositories you pick. |
@@ -126,7 +126,7 @@ tokens when that is all it should do. Press `⌘K` anywhere for the command pale
 | Command | Description |
 | --- | --- |
 | `ferrum setup` | Prepares the host: packages, nginx, the panel's certificate and the first passkey. Resumable. |
-| `ferrum doctor` | Checks that this host is an Ubuntu release Ferrum supports. |
+| `ferrum doctor` | Checks that this host is a supported Ubuntu release (22.04, 24.04 or 26.04). |
 | `ferrum passkey enroll` | Prints a single-use link to create a passkey. |
 | `ferrum token create --name <what for>` | Mints an API token, shown once. Add `--read-only` for one that can only watch. |
 | `ferrum deploy <app>` | Queues a deploy and follows its log. `--ref` picks a tag, branch or commit. |

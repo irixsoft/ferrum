@@ -17,9 +17,8 @@ die() { printf '\n%s\n\n' "$1" >&2; exit 1; }
 . /etc/os-release
 
 case "${ID:-}:${VERSION_ID:-}" in
-  ubuntu:22.04|ubuntu:24.04) ;;
-  *) die "Ferrum supports Ubuntu 22.04 and 24.04.
-This host is ${PRETTY_NAME:-unknown}." ;;
+  ubuntu:22.04|ubuntu:24.04|ubuntu:26.04) ;;
+  *) die "Ferrum supports Ubuntu 22.04, 24.04 and 26.04. This host is ${PRETTY_NAME:-unknown}." ;;
 esac
 
 case "$(uname -m)" in
