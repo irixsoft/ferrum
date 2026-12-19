@@ -301,12 +301,18 @@ impl Ferrum {
                             .unwrap_or_default(),
                     ),
                 };
+                let domain = args.domain.trim().to_ascii_lowercase();
+                let dns_provider_id = found
+                    .domains
+                    .iter()
+                    .find(|d| d.domain == domain)
+                    .and_then(|d| d.dns_provider_id.clone());
                 let new = NewDomain {
-                    domain: args.domain.trim().to_ascii_lowercase(),
+                    domain,
                     job,
                     target,
                     primary: false,
-                    dns_provider_id: None,
+                    dns_provider_id,
                 };
                 let list = domains::put(&found.domains, new);
                 apps::apply_domains(&self.state, &found.slug, list).await
