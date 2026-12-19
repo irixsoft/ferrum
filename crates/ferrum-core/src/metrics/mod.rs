@@ -57,6 +57,11 @@ pub async fn record(state: &State, scope: &str, sample: &Sample) -> anyhow::Resu
     Ok(())
 }
 
+/// The seconds each chart point covers when `since_secs` is drawn as at most `points` points.
+pub fn slice(since_secs: u64, points: usize) -> i64 {
+    (since_secs / points.max(1) as u64).max(INTERVAL.as_secs()) as i64
+}
+
 /// Bucketed averages over the last `since_secs`, at most `points` of them; `cpu` in percent and
 /// `memory_bytes` as they were sampled.
 pub async fn series(
@@ -65,7 +70,7 @@ pub async fn series(
     since_secs: u64,
     points: usize,
 ) -> anyhow::Result<Series> {
-    let bucket = (since_secs / points.max(1) as u64).max(INTERVAL.as_secs()) as i64;
+    let bucket = slice(since_secs, points);
     let from = now() - since_secs as i64;
     let rows = sqlx::query!(
         r#"SELECT (at / ?) * ? AS "t!: i64", avg(cpu_pct) AS "cpu!: f64", avg(memory_bytes) AS "memory!: f64"
@@ -116,7 +121,10 @@ pub async fn prune(state: &State) -> anyhow::Result<u64> {
     let done = sqlx::query!("DELETE FROM metrics WHERE at < ?", cutoff)
         .execute(&state.pool)
         .await?;
-    Ok(done.rows_affected())
+    let readings = sqlx::query!("DELETE FROM connection_readings WHERE at < ?", cutoff)
+        .execute(&state.pool)
+        .await?;
+    Ok(done.rows_affected() + readings.rows_affected())
 }
 
 #[cfg(test)]

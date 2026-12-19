@@ -6,7 +6,8 @@ use instant_acme::{
     NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use rustls::pki_types::CertificateDer;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -172,10 +173,7 @@ impl Issuer {
         directory: Directory,
         contact_email: &str,
     ) -> Result<Self, AcmeError> {
-        let stored = state
-            .get_setting(ACCOUNT_SETTING)
-            .await
-            .map_err(|e| AcmeError::State(e.to_string()))?;
+        let stored = load_account_json(state).await?;
 
         let account = match stored {
             Some(json) => {
@@ -199,10 +197,7 @@ impl Issuer {
                     .await?;
                 let json = serde_json::to_string(&creds)
                     .map_err(|e| AcmeError::State(format!("serialising ACME account: {e}")))?;
-                state
-                    .set_setting(ACCOUNT_SETTING, &json)
-                    .await
-                    .map_err(|e| AcmeError::State(e.to_string()))?;
+                store_account_json(state, &json).await?;
                 account
             }
         };
@@ -350,10 +345,7 @@ impl Issuer {
             let token = challenge.token.clone();
             let authorization = challenge.key_authorization();
 
-            std::fs::create_dir_all(&self.webroot)?;
-            let path = self.webroot.join(&token);
-            std::fs::write(&path, authorization.as_str())?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+            let path = write_challenge(&self.webroot, &token, authorization.as_str())?;
             written.push(path);
 
             challenge.set_ready().await?;
@@ -401,9 +393,72 @@ impl Issuer {
     }
 }
 
+async fn load_account_json(state: &State) -> Result<Option<String>, AcmeError> {
+    let stored = state
+        .get_setting(ACCOUNT_SETTING)
+        .await
+        .map_err(|e| AcmeError::State(e.to_string()))?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let plain = crate::secrets::decrypt(&state.key, &stored)
+        .map_err(|e| AcmeError::State(e.to_string()))?;
+    if !crate::secrets::is_encrypted(&stored) {
+        store_account_json(state, &plain).await?;
+    }
+    Ok(Some(plain))
+}
+
+async fn store_account_json(state: &State, json: &str) -> Result<(), AcmeError> {
+    let sealed = crate::secrets::encrypt(&state.key, json);
+    state
+        .set_setting(ACCOUNT_SETTING, &sealed)
+        .await
+        .map_err(|e| AcmeError::State(e.to_string()))
+}
+
+fn valid_challenge_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn write_challenge(webroot: &Path, token: &str, authorization: &str) -> Result<PathBuf, AcmeError> {
+    if !valid_challenge_token(token) {
+        return Err(AcmeError::State("invalid ACME challenge token".into()));
+    }
+    std::fs::create_dir_all(webroot)?;
+    let path = webroot.join(token);
+    write_secret(&path, authorization, 0o644)?;
+    Ok(path)
+}
+
 fn write_secret(path: &Path, contents: &str, mode: u32) -> Result<(), AcmeError> {
-    std::fs::write(path, contents)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| AcmeError::State(format!("no parent directory for {}", path.display())))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -490,5 +545,74 @@ mod tests {
     fn staging_and_production_directories_differ() {
         assert_ne!(Directory::LetsEncrypt.url(), Directory::Staging.url());
         assert!(Directory::Staging.url().contains("staging"));
+    }
+
+    #[test]
+    fn write_secret_replaces_atomically_with_mode_and_does_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "keep").unwrap();
+        let key = dir.path().join("key.pem");
+        std::os::unix::fs::symlink(&outside, &key).unwrap();
+
+        write_secret(&key, "PRIVATE", 0o600).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        let meta = std::fs::symlink_metadata(&key).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "PRIVATE");
+    }
+
+    #[test]
+    fn challenge_tokens_outside_base64url_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let webroot = dir.path().join("webroot");
+        for bad in ["", ".", "..", "../escape", "a/b", "tok with space"] {
+            assert!(write_challenge(&webroot, bad, "auth").is_err(), "{bad:?}");
+        }
+        assert!(!dir.path().join("escape").exists());
+        let ok = write_challenge(&webroot, "TOKEN_abc-123", "auth").unwrap();
+        assert_eq!(std::fs::read_to_string(&ok).unwrap(), "auth");
+    }
+
+    #[tokio::test]
+    async fn acme_account_credentials_are_sealed_and_legacy_plaintext_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).await.unwrap();
+        store_account_json(&state, r#"{"key":"secret"}"#)
+            .await
+            .unwrap();
+        let raw = state.get_setting(ACCOUNT_SETTING).await.unwrap().unwrap();
+        assert!(crate::secrets::is_encrypted(&raw), "{raw}");
+        assert!(!raw.contains("secret"), "{raw}");
+        assert_eq!(
+            load_account_json(&state).await.unwrap().as_deref(),
+            Some(r#"{"key":"secret"}"#)
+        );
+
+        state
+            .set_setting(ACCOUNT_SETTING, r#"{"legacy":"plain"}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_account_json(&state).await.unwrap().as_deref(),
+            Some(r#"{"legacy":"plain"}"#)
+        );
+        let upgraded = state.get_setting(ACCOUNT_SETTING).await.unwrap().unwrap();
+        assert!(crate::secrets::is_encrypted(&upgraded), "{upgraded}");
+    }
+
+    #[tokio::test]
+    async fn a_sealed_acme_account_alone_refuses_to_start_without_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).await.unwrap();
+        store_account_json(&state, r#"{"key":"secret"}"#)
+            .await
+            .unwrap();
+        drop(state);
+        std::fs::remove_file(dir.path().join(crate::secrets::KEY_FILE)).unwrap();
+        let refused = State::open(dir.path()).await;
+        let message = format!("{:#}", refused.err().expect("no key, a sealed account"));
+        assert!(message.contains(crate::secrets::MISSING_KEY), "{message}");
     }
 }

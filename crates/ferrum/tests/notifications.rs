@@ -169,7 +169,7 @@ async fn prefs_default_on_change_one_at_a_time_and_refuse_an_unknown_kind() {
     let prefs = h.get_with_cookie("/api/push/prefs", &cookie).await;
     assert_eq!(
         prefs.json,
-        serde_json::json!({"enabled": {"broke": true, "deploy_failed": true, "deploy_live": true, "update": true}})
+        serde_json::json!({"enabled": {"broke": true, "deploy_failed": true, "deploy_live": true, "ubuntu_upgrade": true, "update": true}})
     );
 
     let changed = h
@@ -237,4 +237,196 @@ async fn the_events_log_lists_counts_and_marks_read_and_push_is_for_people_only(
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     let allowed = h.get_with_bearer("/api/events/unread", &token).await;
     assert_eq!(allowed.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn ubuntu_upgrade_finished_notification_names_only_installed_services() {
+    use ferrum_core::release::{Gate, HostRelease};
+    use ferrum_core::{apps, redis, setup, upgrade};
+    use ferrum_platform::ubuntu::{REDIS_SERVER, apt_sources_path, keyring_path};
+    use ferrum_platform::{Platform, known_release};
+    use std::path::Path;
+
+    let disabled = |uri: &str, suite: &str, component: &str| {
+        format!("Types: deb\nURIs: {uri}\nSuites: {suite}\nComponents: {component}\nEnabled: no\n")
+    };
+
+    let resolute = known_release("resolute").unwrap();
+
+    let gate_all = Gate::new(HostRelease::from_known(resolute));
+    let h_all =
+        support::harness_with_gate(support::NO_GITHUB, support::NO_GITHUB, gate_all.clone()).await;
+    setup::set_hostname(&h_all.db, support::HOSTNAME)
+        .await
+        .unwrap();
+    let link = h_all.enrollment("Saeed").await;
+    let mut key = support::soft_passkey();
+    let cookie = h_all
+        .register(&mut key, &link)
+        .await
+        .session_cookie()
+        .unwrap();
+
+    h_all
+        .db
+        .set_setting(upgrade::RELEASE_KEY, "noble")
+        .await
+        .unwrap();
+    for (name, uri, suite, component) in [
+        (
+            "nginx",
+            "https://nginx.org/packages/ubuntu",
+            "noble",
+            "nginx",
+        ),
+        (
+            "pgdg",
+            "https://apt.postgresql.org/pub/repos/apt",
+            "noble-pgdg",
+            "main",
+        ),
+        ("redis", "https://packages.redis.io/deb", "noble", "main"),
+    ] {
+        h_all
+            .platform
+            .write_file(&keyring_path(name), "key", 0o644)
+            .unwrap();
+        h_all
+            .platform
+            .write_file(
+                &apt_sources_path(name),
+                &disabled(uri, suite, component),
+                0o644,
+            )
+            .unwrap();
+    }
+    h_all.platform.answer_installed(&["nginx", "redis"]);
+    h_all.platform.set_postgres_major(18);
+    h_all
+        .platform
+        .write_file(Path::new(REDIS_SERVER), "", 0o755)
+        .unwrap();
+    h_all.create_app("ledger", &cookie).await;
+    let ledger = apps::by_slug(&h_all.db, "ledger").await.unwrap().unwrap();
+    h_all.platform.set_active("ferrum-redis-ledger");
+    redis::request(&h_all.db, h_all.platform.as_ref(), &ledger, 64)
+        .await
+        .unwrap();
+
+    let status = Arc::new(AtomicU16::new(201));
+    let (base, mut rx) = push_service(status).await;
+    let endpoint = format!("{base}/push/upgrade");
+    let registered = h_all
+        .post_with_cookie("/api/push/devices", &subscription(&endpoint), &cookie)
+        .await;
+    assert_eq!(
+        registered.status,
+        StatusCode::CREATED,
+        "{}",
+        registered.json
+    );
+
+    let mut db = h_all.db.clone();
+    db.events_tx = Some(ferrum_core::push::spawn_fanout(
+        h_all.db.clone(),
+        ferrum_core::http::client(),
+    ));
+    let guard = gate_all.acquire_repair().await;
+    let outcome = upgrade::start_with_guard(&db, h_all.platform.clone(), &gate_all, guard)
+        .await
+        .unwrap();
+    assert!(outcome.failed.is_empty(), "{outcome:?}");
+    let pushed = next(&mut rx).await;
+    assert_eq!(pushed.headers["content-encoding"], "aes128gcm");
+    assert_eq!(
+        h_all.platform.calls_matching("service restart"),
+        vec![
+            "service restart nginx".to_string(),
+            "service restart postgresql@18-main".to_string(),
+            "service restart ferrum-redis-ledger".to_string(),
+        ]
+    );
+    assert!(
+        !h_all
+            .platform
+            .calls()
+            .iter()
+            .any(|c| c == "service restart redis-server")
+    );
+
+    let bell = h_all.get_with_cookie("/api/events?unread=1", &cookie).await;
+    assert_eq!(bell.status, StatusCode::OK, "{}", bell.json);
+    assert_eq!(bell.json.as_array().unwrap().len(), 1, "{}", bell.json);
+    assert_eq!(bell.json[0]["kind"], "ubuntu_upgrade");
+    assert_eq!(
+        bell.json[0]["sentence"],
+        "Ubuntu 26.04 upgrade finished: nginx, PostgreSQL and Redis now come from their 26.04 sources."
+    );
+    assert_eq!(bell.json[0]["link"], "/system");
+
+    let gate_two = Gate::new(HostRelease::from_known(resolute));
+    let h_two =
+        support::harness_with_gate(support::NO_GITHUB, support::NO_GITHUB, gate_two.clone()).await;
+    setup::set_hostname(&h_two.db, support::HOSTNAME)
+        .await
+        .unwrap();
+    let link2 = h_two.enrollment("Saeed").await;
+    let mut key2 = support::soft_passkey();
+    let cookie2 = h_two
+        .register(&mut key2, &link2)
+        .await
+        .session_cookie()
+        .unwrap();
+
+    h_two
+        .db
+        .set_setting(upgrade::RELEASE_KEY, "noble")
+        .await
+        .unwrap();
+    for (name, uri, suite, component) in [
+        (
+            "nginx",
+            "https://nginx.org/packages/ubuntu",
+            "noble",
+            "nginx",
+        ),
+        (
+            "pgdg",
+            "https://apt.postgresql.org/pub/repos/apt",
+            "noble-pgdg",
+            "main",
+        ),
+    ] {
+        h_two
+            .platform
+            .write_file(&keyring_path(name), "key", 0o644)
+            .unwrap();
+        h_two
+            .platform
+            .write_file(
+                &apt_sources_path(name),
+                &disabled(uri, suite, component),
+                0o644,
+            )
+            .unwrap();
+    }
+    h_two.platform.answer_installed(&["nginx"]);
+    h_two.platform.set_postgres_major(18);
+
+    let guard2 = gate_two.acquire_repair().await;
+    let outcome2 = upgrade::start_with_guard(&h_two.db, h_two.platform.clone(), &gate_two, guard2)
+        .await
+        .unwrap();
+    assert!(outcome2.failed.is_empty(), "{outcome2:?}");
+
+    let bell2 = h_two
+        .get_with_cookie("/api/events?unread=1", &cookie2)
+        .await;
+    assert_eq!(bell2.status, StatusCode::OK, "{}", bell2.json);
+    assert_eq!(bell2.json.as_array().unwrap().len(), 1, "{}", bell2.json);
+    assert_eq!(bell2.json[0]["kind"], "ubuntu_upgrade");
+    assert_eq!(
+        bell2.json[0]["sentence"],
+        "Ubuntu 26.04 upgrade finished: nginx and PostgreSQL now come from their 26.04 sources."
+    );
 }

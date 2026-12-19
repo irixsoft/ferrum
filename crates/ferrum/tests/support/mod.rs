@@ -15,6 +15,7 @@ use ferrum::server::Deps;
 use ferrum_core::acme::Directory;
 use ferrum_core::dns::Lookup;
 use ferrum_core::github::Api;
+use ferrum_core::release::{Gate, HostRelease};
 use ferrum_core::runtime::toolchain::Store;
 use ferrum_core::runtime::{Mirrors, RuntimeKind};
 use ferrum_core::state::State;
@@ -86,9 +87,19 @@ pub async fn harness_without_hostname(base: &str) -> Harness {
     harness_with_deps(base, NO_GITHUB).await
 }
 
+pub fn noble_gate() -> Gate {
+    Gate::new(HostRelease::from_known(
+        ferrum_platform::known_release("noble").expect("noble is in the known table"),
+    ))
+}
+
 /// `downloads` stands in for nodejs.org: the release index and the tarballs both come from it.
 /// DNS answers are pinned and the ACME directory is unreachable, so no test leaves the machine.
 pub async fn harness_with_deps(github_base: &str, downloads: &str) -> Harness {
+    harness_with_gate(github_base, downloads, noble_gate()).await
+}
+
+pub async fn harness_with_gate(github_base: &str, downloads: &str, gate: Gate) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let db = State::open(dir.path()).await.unwrap();
     let github_api = Api::at(github_base);
@@ -104,7 +115,7 @@ pub async fn harness_with_deps(github_base: &str, downloads: &str) -> Harness {
             dotnet_script: format!("{downloads}/dotnet-install.sh"),
             corepack: format!("{downloads}/corepack.tgz"),
         },
-        codename: "noble".into(),
+        gate,
         directory: Directory::Custom {
             url: format!("{NO_GITHUB}/acme"),
             root_pem: None,

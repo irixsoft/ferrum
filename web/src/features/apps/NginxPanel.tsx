@@ -1,13 +1,17 @@
 import { useEffect, useState } from "react";
 import { Lock } from "lucide-react";
 import { ApiError, useNginx, useSetCustomNginx } from "@/lib/api";
+import { FROM_FILE, locked } from "@/lib/locks";
+import { sizeText } from "@/lib/size";
+import type { App } from "@/types/api";
 import { Card, CardBody, CardFoot, CardHeader } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { Code } from "@/components/ui/Code";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : e ? String(e) : null);
 
-export function NginxPanel({ slug }: { slug: string }) {
+export function NginxPanel({ app }: { app: Pick<App, "slug" | "upload_limit" | "follow_repo_file" | "file_record"> }) {
+  const { slug } = app;
   const { data: files } = useNginx(slug);
   const save = useSetCustomNginx(slug);
   const [draft, setDraft] = useState<string | null>(null);
@@ -33,6 +37,12 @@ export function NginxPanel({ slug }: { slug: string }) {
           }
         />
         <CardBody>
+          <p className="text-[13px] text-ink-2 mb-3">
+            Uploads up to {sizeText(app.upload_limit)}
+            {locked(app.follow_repo_file, app.file_record, "upload_limit") ? (
+              <span className="text-ink-4"> · {FROM_FILE}</span>
+            ) : null}
+          </p>
           <pre className="bg-inset border border-line rounded-inset p-3 font-mono text-[12px] leading-relaxed text-ink-3 overflow-x-auto">
             {files.managed || "Not written yet."}
           </pre>

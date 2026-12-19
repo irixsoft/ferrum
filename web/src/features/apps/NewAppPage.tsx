@@ -24,6 +24,7 @@ import { Code } from "@/components/ui/Code";
 import { ConfigForm, draftFromDetection, toNewApp, type Draft, type Sources } from "./ConfigForm";
 import { EnvRows, ImportEnv, RequiredNote, blankRow, rowsFromRequired, type EnvRow } from "./EnvironmentPanel";
 import { SharedDirHint } from "./SharedDirHint";
+import { recordFromManifest } from "@/lib/locks";
 import { followSlug } from "@/lib/slug";
 import { ago, bytes } from "@/lib/utils";
 import type { App, Detected, GithubRepo, Manifest, Progress } from "@/types/api";
@@ -457,6 +458,7 @@ function Review({
         onChange={setDraft}
         onToolchainChange={onToolchainChange}
         sources={sources}
+        record={recordFromManifest(detected.manifest)}
         creating
       />
 

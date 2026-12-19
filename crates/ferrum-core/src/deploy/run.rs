@@ -3,6 +3,7 @@ use super::steps::Job;
 use super::{Outcome, by_id};
 use crate::apps;
 use crate::github::Api;
+use crate::release::Gate;
 use crate::runtime::Mirrors;
 use crate::runtime::toolchain::Store;
 use crate::settings;
@@ -26,6 +27,7 @@ pub struct Ctx {
     pub log: Log,
     pub toolchains: Store,
     pub mirrors: Mirrors,
+    pub gate: Gate,
     pub build_memory_mb: u64,
     pub build_timeout: Duration,
     pub migrate_timeout: Duration,
@@ -41,6 +43,7 @@ impl Ctx {
         github: Api,
         http: reqwest::Client,
         toolchains: Store,
+        gate: Gate,
     ) -> Self {
         let total_kb = platform.total_memory_kb().unwrap_or(0);
         Self {
@@ -52,6 +55,7 @@ impl Ctx {
             log: Log::default(),
             toolchains,
             mirrors: Mirrors::default(),
+            gate,
             build_memory_mb: settings::default_memory_mb(total_kb),
             build_timeout: Duration::from_secs(settings::DEFAULT_BUILD_SECS),
             migrate_timeout: Duration::from_secs(settings::DEFAULT_MIGRATE_SECS),
@@ -149,6 +153,7 @@ mod tests {
             Api::at("http://127.0.0.1:1").with_fixed_token("ghs_fixed"),
             crate::http::client(),
             Store::at("/var/lib/ferrum/runtimes"),
+            crate::release::noble_gate(),
         );
         ctx.health_interval = Duration::from_millis(20);
         ctx.settle = Duration::from_millis(30);
@@ -438,13 +443,11 @@ mod tests {
         let ctx = ctx(&state, &p);
         let (outcome, d) = deploy(&ctx, &app, "abc1234").await;
         assert_eq!(outcome, Outcome::Failed);
-        assert!(
-            d.failure_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("asks for bun 1.2.3, which is not installed"),
-            "{:?}",
-            d.failure_reason
+        assert_eq!(
+            d.failure_reason.as_deref(),
+            Some(
+                "ferrum.toml asks for Bun 1.2.3, which is not installed. Install it from System → Runtimes, then deploy again."
+            )
         );
 
         sqlx::query("INSERT INTO toolchains (kind, version, path, size_bytes) VALUES ('bun', '1.2.3', '/x', 1)")
@@ -1533,6 +1536,10 @@ mod tests {
         let p = Arc::new(FakePlatform::new());
         let health = Health::serve(200).await;
         let app = migrating_app(&state, &p, health.port, true).await;
+        sqlx::query("INSERT INTO toolchains (kind, version, path, size_bytes) VALUES ('node', '22.11.0', '/x', 1)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
         let ctx = ctx(&state, &p);
         let (_, d1) = deploy(&ctx, &app, "1111111").await;
         let (_, d2) = deploy(&ctx, &app, "2222222").await;

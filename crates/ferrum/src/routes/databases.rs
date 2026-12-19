@@ -2,6 +2,7 @@ use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::{AppState, Install, JobStatus};
 use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Request, State as Extract};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get};
@@ -131,6 +132,7 @@ async fn install(
     Extract(app): Extract<AppState>,
     _: Caller,
 ) -> ApiResult<(StatusCode, Json<Status>)> {
+    app.gate.known()?;
     let started = {
         let mut state = app.postgres_install.lock().unwrap();
         if *state == Install::Running {
@@ -143,8 +145,12 @@ async fn install(
     if started {
         let task = app.clone();
         tokio::spawn(async move {
-            let result =
-                postgres::ensure_installed(&task.db, task.platform.as_ref(), &task.codename).await;
+            let result = match task.gate.apt().await {
+                Ok((_apt, release)) => {
+                    postgres::ensure_installed(&task.db, task.platform.as_ref(), release).await
+                }
+                Err(e) => Err(e.into()),
+            };
             *task.postgres_install.lock().unwrap() = match result {
                 Ok(_) => Install::Idle,
                 Err(e) => Install::Failed(e.to_string()),
@@ -195,9 +201,18 @@ pub(crate) async fn create_database(
         None => None,
     };
     let label = new.env_label.clone();
+    let _apt = if !postgres::missing_extension_packages(app.platform.as_ref(), &new.extensions)
+        .map_err(anyhow::Error::from)?
+        .is_empty()
+    {
+        Some(app.gate.apt().await?)
+    } else {
+        None
+    };
     let created = postgres::create(&app.db, app.platform.as_ref(), new)
         .await
         .map_err(db_error)?;
+    drop(_apt);
     if let Some(target) = linked_app {
         postgres::link_with_labels(&app.db, app.platform.as_ref(), &target, &created.name, None)
             .await?;
@@ -410,10 +425,12 @@ async fn receive(app: &AppState, name: &str, staged: &Staged, body: Body) -> Api
 
 async fn remove(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(name): Path<String>,
-    Json(body): Json<Named>,
+    body: Result<Json<Named>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
+    let Json(body) = body?;
     if body.name.trim() != name {
         return Err(ApiError::bad_request(
             "Type the database's name exactly to delete it.",
@@ -431,6 +448,17 @@ async fn enable_extension(
     Path(name): Path<String>,
     Json(body): Json<Named>,
 ) -> ApiResult<StatusCode> {
+    let _apt = if !postgres::missing_extension_packages(
+        app.platform.as_ref(),
+        std::slice::from_ref(&body.name),
+    )
+    .map_err(anyhow::Error::from)?
+    .is_empty()
+    {
+        Some(app.gate.apt().await?)
+    } else {
+        None
+    };
     postgres::enable_extension(&app.db, app.platform.as_ref(), &name, &body.name)
         .await
         .map_err(db_error)?;
@@ -486,9 +514,10 @@ async fn create_role(
 
 async fn remove_role(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path((name, role)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let db = database(&app, &name).await?;
     postgres::roles::remove(&app.db, app.platform.as_ref(), &db, &role)
         .await

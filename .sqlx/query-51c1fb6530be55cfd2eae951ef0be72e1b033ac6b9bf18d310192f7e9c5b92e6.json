@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT at AS \"at!: i64\", busy AS \"busy!: u32\", idle AS \"idle!: u32\"\n           FROM connection_readings WHERE database_id = ? AND role = ? AND at >= ? ORDER BY at",
+  "describe": {
+    "columns": [
+      {
+        "name": "at!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "busy!: u32",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "idle!: u32",
+        "ordinal": 2,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "51c1fb6530be55cfd2eae951ef0be72e1b033ac6b9bf18d310192f7e9c5b92e6"
+}

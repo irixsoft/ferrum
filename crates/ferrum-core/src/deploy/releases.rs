@@ -1,9 +1,10 @@
 use crate::apps::App;
 use crate::apps::provision::app_dir;
+use crate::runtime::RuntimeKind;
 use crate::state::State;
 use crate::time;
 use ferrum_platform::Platform;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::path::{Path, PathBuf};
 
 pub const KEEP: usize = 5;
@@ -18,6 +19,28 @@ pub struct Release {
     pub commit_message: Option<String>,
     pub built_at: String,
     pub current: bool,
+    #[serde(flatten, serialize_with = "serialize_runtime")]
+    pub runtime: Option<(RuntimeKind, String)>,
+}
+
+fn serialize_runtime<S: Serializer>(
+    runtime: &Option<(RuntimeKind, String)>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Fields<'a> {
+        runtime_kind: Option<RuntimeKind>,
+        runtime_version: Option<&'a str>,
+    }
+    let (runtime_kind, runtime_version) = match runtime {
+        Some((kind, version)) => (Some(*kind), Some(version.as_str())),
+        None => (None, None),
+    };
+    Fields {
+        runtime_kind,
+        runtime_version,
+    }
+    .serialize(serializer)
 }
 
 pub fn releases_dir(app: &App) -> PathBuf {
@@ -49,13 +72,16 @@ pub async fn record(
     let id = uuid::Uuid::new_v4().to_string();
     let dir = dir.to_string_lossy().to_string();
     sqlx::query!(
-        "INSERT INTO releases (id, app_id, dir, git_ref, commit_sha, commit_message) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO releases (id, app_id, dir, git_ref, commit_sha, commit_message, runtime_kind, runtime_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         id,
         app.id,
         dir,
         git_ref,
         commit_sha,
-        commit_message
+        commit_message,
+        app.toolchain,
+        app.runtime_version,
     )
     .execute(&state.pool)
     .await?;
@@ -92,6 +118,7 @@ async fn all(state: &State, app_id: Option<&str>) -> anyhow::Result<Vec<Release>
     let rows = sqlx::query!(
         r#"SELECT r.id AS "id!", r.app_id AS "app_id!", r.dir AS "dir!", r.git_ref AS "git_ref!",
                   r.commit_sha AS "commit_sha!", r.commit_message, r.built_at AS "built_at!",
+                  r.runtime_kind AS "runtime_kind: RuntimeKind", r.runtime_version,
                   (a.current_release_id = r.id) AS "current!: bool"
            FROM releases r JOIN apps a ON a.id = r.app_id
            WHERE ? IS NULL OR r.app_id = ?
@@ -112,6 +139,7 @@ async fn all(state: &State, app_id: Option<&str>) -> anyhow::Result<Vec<Release>
             commit_message: r.commit_message,
             built_at: time::utc(r.built_at),
             current: r.current,
+            runtime: r.runtime_kind.zip(r.runtime_version),
         })
         .collect())
 }

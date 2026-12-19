@@ -14,13 +14,27 @@ use std::sync::Mutex;
 pub enum SecurityError {
     #[error("The firewall is already enabled.")]
     AlreadyEnabled,
+    #[error("The firewall is off; turn it on first.")]
+    FirewallOff,
+    #[error("That rule is already there.")]
+    RuleExists,
+    #[error("That rule is Protected and cannot be removed.")]
+    Protected,
+    #[error("Port must be a number from 1 to 65535, or a range such as 49160:49200.")]
+    BadPort,
+    #[error("From must be an IP address or a range such as 203.0.113.0/24.")]
+    BadSource,
+    #[error("A note can be up to 40 characters, without quotes.")]
+    BadNote,
     #[error(
         "No SSH key is installed. Add your public key to {} and it will appear here.",
         ROOT_AUTHORIZED_KEYS
     )]
     NoKeys,
-    #[error("{0} is not an IP address.")]
-    BadAddress(String),
+    #[error("{0} is not an IP address or range.")]
+    BadEntry(String),
+    #[error("fail2ban is off; turn it on first.")]
+    Fail2banOff,
     #[error("{0} is not banned.")]
     NotBanned(String),
     #[error("The host refused: {0}")]
@@ -31,16 +45,25 @@ pub enum SecurityError {
 pub struct Firewall {
     pub enabled: bool,
     pub ssh_port: u16,
-    pub rules: Vec<FirewallRule>,
+    pub rules: Vec<RuleView>,
+    /// Only while the firewall is off: the host restores its own rules from `rules.v4` at boot.
     pub persisted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RuleView {
+    #[serde(flatten)]
+    pub rule: FirewallRule,
+    pub protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Bans {
-    pub installed: bool,
+    pub on: bool,
     pub jails: Vec<String>,
     pub banned: Vec<Ban>,
     pub allowlist: Vec<String>,
+    pub settings: bans::Settings,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,23 +88,27 @@ pub struct Security {
 
 static LAST_SSHD_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
-/// The read side tolerates a failing `sshd -T`; every write side reads it strictly.
-pub fn sshd_or_default(platform: &dyn Platform) -> Sshd {
+pub(super) fn read_sshd(platform: &dyn Platform) -> Option<Sshd> {
     match platform.sshd_effective() {
         Ok(sshd) => {
             *LAST_SSHD_ERROR.lock().unwrap() = None;
-            sshd
+            Some(sshd)
         }
         Err(e) => {
             if changed(&mut LAST_SSHD_ERROR.lock().unwrap(), &e.to_string()) {
                 tracing::warn!(error = %e, "reading the effective sshd config");
             }
-            Sshd {
-                port: 22,
-                password_auth: true,
-            }
+            None
         }
     }
+}
+
+/// The read side tolerates a failing `sshd -T`; every write side reads it strictly.
+pub fn sshd_or_default(platform: &dyn Platform) -> Sshd {
+    read_sshd(platform).unwrap_or(Sshd {
+        port: 22,
+        password_auth: true,
+    })
 }
 
 /// The status is polled, so a failure is logged when it appears or changes, not on every poll.
@@ -94,7 +121,14 @@ fn changed(last: &mut Option<String>, error: &str) -> bool {
 }
 
 pub async fn status(state: &State, platform: &dyn Platform) -> anyhow::Result<Security> {
-    let sshd = sshd_or_default(platform);
+    let probed = read_sshd(platform);
+    if let Some(sshd) = probed {
+        bans::sync_ssh_port(state, platform, sshd.port).await?;
+    }
+    let sshd = probed.unwrap_or(Sshd {
+        port: 22,
+        password_auth: true,
+    });
     Ok(Security {
         firewall: firewall::status(platform, sshd)?,
         bans: bans::status(state, platform).await?,

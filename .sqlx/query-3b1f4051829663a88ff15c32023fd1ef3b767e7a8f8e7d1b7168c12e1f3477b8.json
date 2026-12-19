@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO releases (id, app_id, dir, git_ref, commit_sha, commit_message, runtime_kind, runtime_version)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": []
+  },
+  "hash": "3b1f4051829663a88ff15c32023fd1ef3b767e7a8f8e7d1b7168c12e1f3477b8"
+}

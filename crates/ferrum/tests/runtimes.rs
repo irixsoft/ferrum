@@ -2,6 +2,7 @@ mod support;
 
 use axum::http::StatusCode;
 use ferrum_core::runtime::RuntimeKind;
+use serde_json::{Value, json};
 use support::{signed_in, signed_in_and_connected, signed_in_with_downloads};
 
 #[tokio::test]
@@ -43,20 +44,40 @@ async fn installing_a_runtime_streams_progress_and_ends_with_ready() {
     assert_eq!(listed.json["installed"][0]["version"], "22.11.0");
     assert!(listed.json["installed"][0]["size_bytes"].as_u64().unwrap() > 0);
     assert_eq!(listed.json["dotnet_channels"][0], "10.0");
+}
 
-    let again = h
+#[tokio::test]
+async fn installing_an_installed_version_says_so_and_downloads_nothing() {
+    let (h, cookie, downloads) = signed_in_with_downloads().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.5").await;
+    let res = h
+        .post_with_cookie("/api/runtimes/bun/1.4.5", "", &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.text);
+    assert_eq!(res.json["error"], "Bun 1.4.5 is already installed.");
+    assert_eq!(downloads.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_recorded_version_whose_directory_is_gone_installs_again() {
+    let (h, cookie, downloads) = signed_in_with_downloads().await;
+    h.pretend_toolchain(RuntimeKind::Node, "22.11.0").await;
+    std::fs::remove_dir_all(h.toolchains.dir(RuntimeKind::Node, "22.11.0")).unwrap();
+    let res = h
         .post_with_cookie("/api/runtimes/node/22.11.0", "", &cookie)
         .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
     assert!(
-        again
-            .text
-            .trim_end()
-            .ends_with(r#"data: {"state":"ready"}"#)
+        res.text.trim_end().ends_with(r#"data: {"state":"ready"}"#),
+        "{}",
+        res.text
     );
-    assert_eq!(
-        downloads.hits(),
-        1,
-        "an installed toolchain is not fetched again"
+    assert_eq!(downloads.hits(), 1);
+    assert!(
+        h.toolchains
+            .dir(RuntimeKind::Node, "22.11.0")
+            .join("bin/node")
+            .exists()
     );
 }
 
@@ -149,6 +170,101 @@ async fn each_toolchain_names_the_apps_that_run_on_it() {
     };
     assert_eq!(used_by("node"), serde_json::json!(["ledger"]));
     assert_eq!(used_by("bun"), serde_json::json!([]));
+}
+
+async fn listed(h: &support::Harness, cookie: &str, kind: &str, version: &str) -> Option<Value> {
+    h.get_with_cookie("/api/runtimes", cookie).await.json["installed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == kind && t["version"] == version)
+        .cloned()
+}
+
+#[tokio::test]
+async fn removing_an_unused_version_deletes_its_directory_and_record() {
+    let (h, cookie) = signed_in().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.6").await;
+    let row = listed(&h, &cookie, "bun", "1.4.6").await.unwrap();
+    assert_eq!(row["in_use"], json!([]));
+
+    let res = h
+        .delete_with_cookie("/api/runtimes/bun/1.4.6", &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.text);
+    let dir = h.toolchains.dir(RuntimeKind::Bun, "1.4.6");
+    assert!(
+        h.platform
+            .calls()
+            .contains(&format!("remove_tree {}", dir.display()))
+    );
+    assert_eq!(listed(&h, &cookie, "bun", "1.4.6").await, None);
+}
+
+#[tokio::test]
+async fn removing_a_version_an_app_is_configured_with_is_refused_and_deletes_nothing() {
+    let (h, cookie) = signed_in().await;
+    h.create_app("ledger", &cookie).await;
+    let row = listed(&h, &cookie, "node", "22.11.0").await.unwrap();
+    assert_eq!(row["in_use"], json!(["In use by ledger"]));
+
+    let res = h
+        .delete_with_cookie("/api/runtimes/node/22.11.0", &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.text);
+    assert_eq!(res.json["error"], "In use by ledger");
+    assert!(h.platform.calls_matching("remove_tree").is_empty());
+    assert!(listed(&h, &cookie, "node", "22.11.0").await.is_some());
+}
+
+#[tokio::test]
+async fn removing_a_version_that_is_not_installed_is_not_found() {
+    let (h, cookie) = signed_in().await;
+    let res = h
+        .delete_with_cookie("/api/runtimes/bun/1.4.4", &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.text);
+    assert_eq!(res.json["error"], "Bun 1.4.4 is not installed.");
+}
+
+#[tokio::test]
+async fn removing_an_invalid_version_or_unknown_runtime_is_refused_up_front() {
+    let (h, cookie) = signed_in().await;
+    for uri in ["/api/runtimes/bun/1.4", "/api/runtimes/bun/..%2fnode"] {
+        let res = h.delete_with_cookie(uri, &cookie).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{uri}: {}", res.text);
+    }
+    for uri in ["/api/runtimes/static/1.0.0", "/api/runtimes/python/3.12.0"] {
+        let res = h.delete_with_cookie(uri, &cookie).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{uri}: {}", res.text);
+    }
+    assert!(h.platform.calls_matching("remove_tree").is_empty());
+}
+
+#[tokio::test]
+async fn a_write_token_cannot_remove_a_version() {
+    let (h, cookie) = signed_in().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.6").await;
+    let token = h.machine_token(false).await;
+    let res = h
+        .delete_with_bearer("/api/runtimes/bun/1.4.6", &token)
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.text);
+    assert_eq!(res.json["error"], "Sign in to the panel to do that.");
+    assert!(h.platform.calls_matching("remove_tree").is_empty());
+    assert!(listed(&h, &cookie, "bun", "1.4.6").await.is_some());
+}
+
+#[tokio::test]
+async fn removing_a_dotnet_version_removes_no_package() {
+    let (h, cookie) = signed_in().await;
+    h.pretend_toolchain(RuntimeKind::Dotnet, "10.0").await;
+    let res = h
+        .delete_with_cookie("/api/runtimes/dotnet/10.0", &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.text);
+    assert_eq!(h.platform.calls_matching("remove_tree").len(), 1);
+    assert!(h.platform.calls_matching("remove_packages").is_empty());
 }
 
 #[tokio::test]

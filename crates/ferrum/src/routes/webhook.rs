@@ -20,12 +20,15 @@ async fn receive(
     body: Bytes,
 ) -> ApiResult<StatusCode> {
     let signature = header(&headers, webhook::SIGNATURE_HEADER).unwrap_or_default();
-    let signer = github::webhook_secrets(&app.db)
+    let signers: Vec<i64> = github::webhook_secrets(&app.db)
         .await?
         .into_iter()
-        .find(|(_, secret)| webhook::verify(secret, signature, &body))
+        .filter(|(_, secret)| webhook::verify(secret, signature, &body))
         .map(|(app_id, _)| app_id)
-        .ok_or_else(|| ApiError::unauthorized(REFUSED))?;
+        .collect();
+    if signers.is_empty() {
+        return Err(ApiError::unauthorized(REFUSED));
+    }
 
     let name = header(&headers, webhook::EVENT_HEADER)
         .ok_or_else(|| ApiError::bad_request("That delivery names no event."))?;
@@ -38,6 +41,19 @@ async fn receive(
     if matches!(event, webhook::Event::Ping | webhook::Event::Other(_)) {
         return Ok(StatusCode::NO_CONTENT);
     }
+
+    let owner = github::owner_of(event.repository());
+    let mut signer = None;
+    for app_id in signers {
+        if github::by_app(&app.db, app_id)
+            .await?
+            .is_some_and(|conn| conn.account.eq_ignore_ascii_case(owner))
+        {
+            signer = Some(app_id);
+            break;
+        }
+    }
+    let signer = signer.ok_or_else(|| ApiError::unauthorized(REFUSED))?;
 
     if webhook::record(&app.db, delivery, &event, &body).await? {
         let queued = app.deployer.react(&app.db, &event).await?;

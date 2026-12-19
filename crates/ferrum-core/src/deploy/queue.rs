@@ -5,7 +5,7 @@ use super::{Commit, Deploy, DeployState, Trigger, abandon_unfinished, by_id, cre
 use crate::apps::{self, App};
 use crate::github::webhook::Event;
 use crate::state::State;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub use crate::github::commits::{Head, head_of};
 
@@ -13,12 +13,14 @@ pub use crate::github::commits::{Head, head_of};
 #[derive(Clone)]
 pub struct Deployer {
     tx: mpsc::UnboundedSender<String>,
+    ready: watch::Receiver<bool>,
     ctx: Ctx,
 }
 
 impl Deployer {
     pub fn start(ctx: Ctx) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (opened, ready) = watch::channel(false);
         let worker = ctx.clone();
         tokio::spawn(async move {
             match abandon_unfinished(&worker.state).await {
@@ -35,7 +37,9 @@ impl Deployer {
                 }
                 Err(e) => tracing::error!(error = ?e, "could not close interrupted commands"),
             }
+            let _ = opened.send(true);
             while let Some(id) = rx.recv().await {
+                worker.gate.settled().await;
                 let waiting = by_id(&worker.state, &id)
                     .await
                     .ok()
@@ -50,7 +54,11 @@ impl Deployer {
                 }
             }
         });
-        Self { tx, ctx }
+        Self { tx, ready, ctx }
+    }
+
+    async fn opened(&self) {
+        let _ = self.ready.clone().wait_for(|open| *open).await;
     }
 
     pub fn ctx(&self) -> &Ctx {
@@ -86,6 +94,7 @@ impl Deployer {
         git_ref: &str,
         commit: &Commit,
     ) -> anyhow::Result<Deploy> {
+        self.opened().await;
         let state = &self.ctx.state;
         if let Some(waiting) = queued_for(state, &app.id).await? {
             super::retarget(state, &waiting.id, git_ref, commit).await?;
@@ -104,6 +113,7 @@ impl Deployer {
         release: &Release,
         restore_deploy_id: Option<&str>,
     ) -> anyhow::Result<Deploy> {
+        self.opened().await;
         let state = &self.ctx.state;
         let commit = Commit {
             sha: Some(release.commit_sha.clone()),
@@ -140,6 +150,7 @@ pub fn matches<'e>(app: &App, event: &'e Event) -> Option<&'e str> {
     (event.repository() == app.repository)
         .then(|| event.pushed_tag())
         .flatten()
+        .filter(|tag| apps::valid_git_ref(tag))
 }
 
 #[cfg(test)]
@@ -181,6 +192,16 @@ mod tests {
             None
         );
         assert_eq!(matches(&ledger, &Event::Ping), None);
+        for bad in ["-evil", "--upload-pack=id", "v1..v2", "v1?x=1", "v1#a"] {
+            assert_eq!(
+                matches(
+                    &ledger,
+                    &push("irixsoft/ledger", &format!("refs/tags/{bad}"), false)
+                ),
+                None,
+                "{bad}"
+            );
+        }
     }
 
     async fn ctx(state: &State, platform: &Arc<FakePlatform>) -> Ctx {
@@ -190,6 +211,7 @@ mod tests {
             Api::at("http://127.0.0.1:1").with_fixed_token("ghs_fixed"),
             crate::http::client(),
             Store::at("/var/lib/ferrum/runtimes"),
+            crate::release::noble_gate(),
         );
         ctx.health_interval = Duration::from_millis(20);
         ctx.settle = Duration::from_millis(30);

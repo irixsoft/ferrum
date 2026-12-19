@@ -11,6 +11,7 @@ const KINDS: Array<{ pref: PushPref; label: string }> = [
   { pref: "deploy_live", label: "Deploy went live" },
   { pref: "broke", label: "Something broke on its own" },
   { pref: "update", label: "Update available" },
+  { pref: "ubuntu_upgrade", label: "Ubuntu upgrade" },
 ];
 
 const SWITCH = [

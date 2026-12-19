@@ -252,6 +252,42 @@ async fn creating_an_app_provisions_it_and_returns_never_deployed() {
 }
 
 #[tokio::test]
+async fn an_app_created_following_its_file_records_what_the_tag_s_file_states() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    h.pretend_toolchain(RuntimeKind::Node, "22.11.0").await;
+    github.serve_repo(
+        "irixsoft/ledger",
+        &[("apps/web/ferrum.toml", "runtime = \"node\"\n")],
+    );
+    let create = |slug: &str, follows: bool| {
+        let mut json: serde_json::Value = serde_json::from_str(&new_app_json(slug)).unwrap();
+        json["follow_repo_file"] = follows.into();
+        json["root"] = "apps/web".into();
+        json.to_string()
+    };
+
+    let res = h
+        .post_with_cookie("/api/apps", &create("ledger", true), &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.json);
+    assert_eq!(
+        res.json["file_record"],
+        serde_json::json!({ "runtime": "node" })
+    );
+    let got = h.get_with_cookie("/api/apps/ledger", &cookie).await;
+    assert_eq!(
+        got.json["file_record"],
+        serde_json::json!({ "runtime": "node" })
+    );
+
+    let res = h
+        .post_with_cookie("/api/apps", &create("docs", false), &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.json);
+    assert!(res.json["file_record"].is_null(), "{}", res.json);
+}
+
+#[tokio::test]
 async fn creating_an_app_needs_its_toolchain_installed_first() {
     let (h, cookie, _github) = signed_in_and_connected().await;
     let res = h
@@ -716,6 +752,76 @@ async fn the_panel_s_own_hostname_is_refused_to_an_app() {
 }
 
 #[tokio::test]
+async fn a_locked_package_list_is_refused_before_anything_installs() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    github.serve_repo(
+        "irixsoft/ledger",
+        &[("ferrum.toml", "packages = [\"ffmpeg\"]\n")],
+    );
+    let mut body: serde_json::Value = serde_json::from_str(&new_app_json("ledger")).unwrap();
+    body["follow_repo_file"] = true.into();
+    body["packages"] = serde_json::json!(["ffmpeg"]);
+    h.create_app_from(&body.to_string(), &cookie).await;
+    let installs_before = h.platform.calls_matching("install_packages").len();
+
+    let expected = "ferrum.toml sets the packages for this app. Change it in the repo, or turn off Follow the repo's file.";
+    let res = h
+        .patch_with_cookie(
+            "/api/apps/ledger",
+            r#"{"packages":["ffmpeg","libvips42"]}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.json);
+    assert_eq!(res.json["error"], expected);
+
+    let token = h.machine_token(false).await;
+    let via_token = h
+        .send(
+            axum::http::Request::builder()
+                .method("PATCH")
+                .uri("/api/apps/ledger")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(axum::body::Body::from(
+                    r#"{"packages":["ffmpeg","libvips42"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(via_token.status, StatusCode::CONFLICT, "{}", via_token.json);
+    assert_eq!(via_token.json["error"], expected);
+    assert_eq!(
+        h.platform.calls_matching("install_packages").len(),
+        installs_before,
+        "a refused change touches nothing on the host"
+    );
+    let stored = h.get_with_cookie("/api/apps/ledger", &cookie).await;
+    assert_eq!(stored.json["packages"], serde_json::json!(["ffmpeg"]));
+}
+
+#[tokio::test]
+async fn an_invalid_package_in_an_update_refuses_before_installing_any_sibling() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    h.create_app("ledger", &cookie).await;
+    let before = h.platform.calls_matching("install_packages").len();
+
+    let res = h
+        .patch_with_cookie(
+            "/api/apps/ledger",
+            r#"{"packages":["ffmpeg","bad!"]}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.json);
+    assert_eq!(
+        h.platform.calls_matching("install_packages").len(),
+        before,
+        "no package is installed when another name in the list is invalid"
+    );
+}
+
+#[tokio::test]
 async fn apps_need_a_session() {
     let (h, _cookie, _github) = signed_in_and_connected().await;
     assert_eq!(h.get("/api/apps").await.status, StatusCode::UNAUTHORIZED);
@@ -723,4 +829,22 @@ async fn apps_need_a_session() {
         h.post("/api/apps/detect", "{}").await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn detecting_an_invalid_repository_ref_or_root_is_refused_up_front() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    let before = github.mint_calls();
+    for body in [
+        r#"{"repository":"../..","ref":"main"}"#,
+        r#"{"repository":"irixsoft/..","ref":"main"}"#,
+        r#"{"repository":"irixsoft/ledger","ref":"--upload-pack=id"}"#,
+        r#"{"repository":"irixsoft/ledger","ref":"main?x=1"}"#,
+        r#"{"repository":"irixsoft/ledger","ref":"main","root":"../secret"}"#,
+        r#"{"repository":"irixsoft/ledger","ref":"main","root":"apps/web\nUser=root"}"#,
+    ] {
+        let res = h.post_with_cookie("/api/apps/detect", body, &cookie).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{body}: {}", res.text);
+    }
+    assert_eq!(github.mint_calls(), before);
 }

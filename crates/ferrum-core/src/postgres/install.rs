@@ -2,7 +2,7 @@ use super::tune::{MAX_CONNECTIONS, render_conf, tuning};
 use crate::state::State;
 use anyhow::bail;
 use ferrum_platform::ubuntu::{PGDG_KEY_URL, pg_cluster_unit, pg_conf_path, pgdg_repo_line};
-use ferrum_platform::{Platform, ServiceAction};
+use ferrum_platform::{KnownRelease, Platform, ServiceAction};
 
 pub const DEFAULT_MAJOR: u32 = 18;
 const MAJOR_SETTING: &str = "postgres.major";
@@ -20,7 +20,7 @@ pub async fn major(state: &State) -> anyhow::Result<Option<u32>> {
 pub async fn ensure_installed(
     state: &State,
     platform: &dyn Platform,
-    codename: &str,
+    release: &'static KnownRelease,
 ) -> anyhow::Result<u32> {
     let pinned = major(state).await?;
     let present = platform.postgres_major_installed();
@@ -44,7 +44,7 @@ pub async fn ensure_installed(
         (None, None) => DEFAULT_MAJOR,
     };
 
-    platform.add_apt_repo(REPO_NAME, PGDG_KEY_URL, &pgdg_repo_line(codename))?;
+    platform.add_apt_repo(REPO_NAME, PGDG_KEY_URL, &pgdg_repo_line(release.codename))?;
     platform.install_packages(&[&package(target), &extension_package(target, "pgvector")])?;
     state
         .set_setting(MAJOR_SETTING, &target.to_string())
@@ -76,7 +76,11 @@ fn write_conf(platform: &dyn Platform, major: u32) -> anyhow::Result<bool> {
 mod tests {
     use super::*;
     use crate::github::tests::state;
-    use ferrum_platform::FakePlatform;
+    use ferrum_platform::{FakePlatform, known_release};
+
+    fn release(codename: &str) -> &'static KnownRelease {
+        known_release(codename).unwrap()
+    }
 
     fn position(calls: &[String], needle: &str) -> usize {
         calls
@@ -89,7 +93,9 @@ mod tests {
     async fn install_adds_pgdg_installs_the_default_major_writes_the_conf_and_restarts() {
         let (_d, state) = state().await;
         let p = FakePlatform::new();
-        let major = ensure_installed(&state, &p, "noble").await.unwrap();
+        let major = ensure_installed(&state, &p, release("noble"))
+            .await
+            .unwrap();
         assert_eq!(major, DEFAULT_MAJOR);
         let calls = p.calls();
         let repo = position(
@@ -114,14 +120,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn install_uses_the_resolute_pgdg_suite_and_postgres_18_on_ubuntu_2604() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        let major = ensure_installed(&state, &p, release("resolute"))
+            .await
+            .unwrap();
+        assert_eq!(major, 18);
+        let calls = p.calls();
+        assert!(calls.contains(
+            &"add_apt_repo pgdg https://www.postgresql.org/media/keys/ACCC4CF8.asc https://apt.postgresql.org/pub/repos/apt resolute-pgdg main"
+                .to_string()
+        ));
+        assert!(
+            calls.contains(&"install_packages postgresql-18 postgresql-18-pgvector".to_string())
+        );
+    }
+
+    #[tokio::test]
     async fn a_second_call_reuses_the_pinned_major_and_touches_no_repo() {
         let (_d, state) = state().await;
         let p = FakePlatform::new();
-        ensure_installed(&state, &p, "noble").await.unwrap();
+        ensure_installed(&state, &p, release("noble"))
+            .await
+            .unwrap();
         let p2 = FakePlatform::new();
         p2.set_postgres_major(DEFAULT_MAJOR);
         assert_eq!(
-            ensure_installed(&state, &p2, "noble").await.unwrap(),
+            ensure_installed(&state, &p2, release("noble"))
+                .await
+                .unwrap(),
             DEFAULT_MAJOR
         );
         assert!(p2.calls_matching("add_apt_repo").is_empty());
@@ -132,7 +160,9 @@ mod tests {
             "the conf was missing on this platform, so it was written and reloaded"
         );
         assert!(
-            ensure_installed(&state, &p2, "noble").await.is_ok()
+            ensure_installed(&state, &p2, release("noble"))
+                .await
+                .is_ok()
                 && p2.calls_matching("service reload").len() == 1,
             "an unchanged conf is not rewritten"
         );
@@ -143,7 +173,12 @@ mod tests {
         let (_d, state) = state().await;
         let p = FakePlatform::new();
         p.set_postgres_major(16);
-        assert_eq!(ensure_installed(&state, &p, "noble").await.unwrap(), 16);
+        assert_eq!(
+            ensure_installed(&state, &p, release("noble"))
+                .await
+                .unwrap(),
+            16
+        );
         assert_eq!(major(&state).await.unwrap(), Some(16));
         assert!(p.calls_matching("install_packages").is_empty());
         assert!(
@@ -158,7 +193,9 @@ mod tests {
         state.set_setting(MAJOR_SETTING, "17").await.unwrap();
         let p = FakePlatform::new();
         p.set_postgres_major(18);
-        let e = ensure_installed(&state, &p, "noble").await.unwrap_err();
+        let e = ensure_installed(&state, &p, release("noble"))
+            .await
+            .unwrap_err();
         assert!(
             e.to_string().contains("17") && e.to_string().contains("18"),
             "{e}"

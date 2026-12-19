@@ -2,8 +2,91 @@ mod support;
 
 use axum::http::StatusCode;
 use ferrum_core::metrics::Sampler;
+use ferrum_core::postgres::connections::QUERY;
 use ferrum_platform::{CgroupStats, ProcStat};
+use serde_json::json;
 use support::signed_in;
+
+#[tokio::test]
+async fn each_role_reads_its_own_connections_now_against_its_own_limit() {
+    let (h, cookie) = signed_in().await;
+    h.platform.set_postgres_major(18);
+    let made = h
+        .post_with_cookie("/api/databases", r#"{"name":"ledger_prod"}"#, &cookie)
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.json);
+    let role = h
+        .post_with_cookie(
+            "/api/databases/ledger_prod/roles",
+            r#"{"name":"app","connection_limit":5}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(role.status, StatusCode::CREATED, "{}", role.json);
+    h.platform.answer_sql(
+        "pg_stat_activity",
+        "ledger_prod|ledger_prod|active|1\n\
+         ledger_prod|ledger_prod|idle|19\n\
+         ledger_prod|ledger_prod_app|idle|3\n\
+         ||active|1\n",
+    );
+    Sampler::new(h.db.clone(), h.platform.clone())
+        .tick()
+        .await
+        .unwrap();
+    let counted = format!("postgres_sql postgres {QUERY}");
+    let before = h.platform.calls_matching(&counted).len();
+
+    let res = h
+        .get_with_cookie("/api/databases/ledger_prod/connections?range=1h", &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.json);
+    let roles = &res.json["roles"];
+    assert_eq!(roles.as_array().unwrap().len(), 2, "{roles}");
+    assert_eq!(roles[0]["role"], "ledger_prod");
+    assert_eq!(roles[0]["owner"], true);
+    assert_eq!(roles[0]["limit"], 20);
+    assert_eq!(roles[0]["now"], json!({ "busy": 1, "idle": 19 }));
+    assert_eq!(roles[0]["points"][0]["busy"], 1);
+    assert_eq!(roles[0]["points"][0]["idle"], 19);
+    assert_eq!(roles[1]["role"], "ledger_prod_app");
+    assert_eq!(roles[1]["owner"], false);
+    assert_eq!(roles[1]["limit"], 5);
+    assert_eq!(roles[1]["now"], json!({ "busy": 0, "idle": 3 }));
+    assert_eq!(h.platform.calls_matching(&counted).len(), before + 1);
+
+    let missing = h
+        .get_with_cookie("/api/databases/nope/connections", &cookie)
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_chart_still_answers_when_postgres_cannot_count_connections_now() {
+    let (h, cookie) = signed_in().await;
+    h.platform.set_postgres_major(18);
+    let made = h
+        .post_with_cookie("/api/databases", r#"{"name":"ledger_prod"}"#, &cookie)
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.json);
+    h.platform.answer_sql(
+        "pg_stat_activity",
+        "ledger_prod|ledger_prod|active|1\nledger_prod|ledger_prod|idle|19\n",
+    );
+    Sampler::new(h.db.clone(), h.platform.clone())
+        .tick()
+        .await
+        .unwrap();
+
+    h.platform.fail_next("pg_stat_activity");
+    let res = h
+        .get_with_cookie("/api/databases/ledger_prod/connections?range=1h", &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.json);
+    let owner = &res.json["roles"][0];
+    assert_eq!(owner["now"], serde_json::Value::Null);
+    assert_eq!(owner["points"][0]["idle"], 19);
+}
 
 #[tokio::test]
 async fn two_ticks_of_the_sampler_put_the_host_and_the_app_on_their_charts() {

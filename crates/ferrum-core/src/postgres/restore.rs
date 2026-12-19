@@ -2,6 +2,7 @@ use super::{Database, DbError, host_error};
 use ferrum_platform::Platform;
 use ferrum_platform::ubuntu::PG_USER;
 use std::io::{BufRead, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -185,7 +186,7 @@ pub fn prepare(
         Format::Plain => {
             let tmp = staged.path.with_extension("tmp");
             let input = std::io::BufReader::new(std::fs::File::open(&staged.path)?);
-            let output = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            let output = std::io::BufWriter::new(open_owner_only(&tmp)?);
             let extensions = rewrite_plain(input, output)?;
             std::fs::rename(&tmp, &staged.path)?;
             Ok(Prepared {
@@ -199,13 +200,24 @@ pub fn prepare(
                 .postgres_restore_list(&staged.path)
                 .map_err(host_error)?;
             let (list, extensions) = filter_list(&listing);
-            std::fs::write(&staged.list, list)?;
+            open_owner_only(&staged.list)?.write_all(list.as_bytes())?;
             Ok(Prepared {
                 extensions,
                 list: Some(staged.list.clone()),
             })
         }
     }
+}
+
+fn open_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
 }
 
 /// Loads the prepared dump into the freshly created database connected as its role, so every
@@ -441,5 +453,30 @@ ALTER TABLE ONLY public.users ADD CONSTRAINT users_pkey PRIMARY KEY (id);\n";
             )]
         );
         assert!(!calls.join("\n").contains(PASSWORD));
+    }
+
+    #[test]
+    fn staged_plain_and_custom_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = Staged::new(dir.path(), "plain_db");
+        std::fs::create_dir_all(&plain.dir).unwrap();
+        std::fs::write(&plain.path, "CREATE TABLE t (id int);\n").unwrap();
+        let p = FakePlatform::new();
+        prepare(&p, &plain, Format::Plain).unwrap();
+        let mode = std::fs::metadata(&plain.path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "rewritten plain dump had mode {mode:o}");
+
+        let custom = Staged::new(dir.path(), "custom_db");
+        std::fs::write(&custom.path, b"PGDMP\x01").unwrap();
+        p.answer_restore_list("5; 0 0 TABLE public t dbadmin\n");
+        prepare(&p, &custom, Format::Custom).unwrap();
+        let mode = std::fs::metadata(&custom.list)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "toc list had mode {mode:o}");
     }
 }

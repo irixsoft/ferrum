@@ -168,6 +168,10 @@ export interface App {
   routes: Route[];
   packages: string[];
   domains: Domain[];
+  /** The keys the ferrum.toml Ferrum read last stated; null until a file is first read. */
+  file_record: FileRecord | null;
+  /** The largest request body nginx passes on, as nginx writes it, such as `64m`. Set only by a following deploy's ferrum.toml. */
+  upload_limit: string;
   current_release_id: string | null;
   status: AppStatus;
   /** No deploy has ever gone live, so there is no unit to restart. */
@@ -175,6 +179,22 @@ export interface App {
   created_at: string;
   updated_at: string;
 }
+
+export interface FileRecord {
+  runtime?: Runtime;
+  version?: string;
+  install?: string;
+  build?: string;
+  migrate?: string;
+  start?: string;
+  upload_limit?: string;
+  processes?: boolean;
+  paths?: boolean;
+  packages?: boolean;
+  required_variables?: boolean;
+}
+
+export type FileKey = keyof FileRecord;
 
 /** A key the app has set, or one ferrum.toml names that nothing has set yet. */
 export interface EnvEntry {
@@ -279,6 +299,8 @@ export interface DatabaseSpec {
 
 /** What the repo's ferrum.toml says about the app's shape; `null` where the file is silent. */
 export interface Manifest {
+  runtime: Runtime | null;
+  version: string | null;
   processes: ProcessInput[];
   routes: RouteInput[];
   commands: Commands;
@@ -313,6 +335,7 @@ export interface InstalledToolchain {
   size_bytes: number;
   installed_at: string;
   used_by: string[];
+  in_use: string[];
 }
 
 export interface Runtimes {
@@ -366,7 +389,8 @@ export type EventKind =
   | "package_dropped"
   | "port_removed"
   | "role_kept"
-  | "processes_changed";
+  | "processes_changed"
+  | "ubuntu_upgrade";
 
 export interface FerrumEvent {
   id: string;
@@ -379,7 +403,7 @@ export interface FerrumEvent {
   read_at: string | null;
 }
 
-export type PushPref = "deploy_failed" | "deploy_live" | "broke" | "update";
+export type PushPref = "deploy_failed" | "deploy_live" | "broke" | "update" | "ubuntu_upgrade";
 
 export interface PushPrefs {
   enabled: Record<PushPref, boolean>;
@@ -496,7 +520,16 @@ export interface HostStatus {
   /** Certificates come from Let's Encrypt's staging directory, which browsers do not trust. */
   certificates_staging: boolean;
   checklist_hidden: boolean;
+  release: HostRelease;
   services: ServiceStatus[];
+}
+
+export interface HostRelease {
+  version: string;
+  codename: string;
+  known: boolean;
+  banner: string | null;
+  upgrade_notice: boolean;
 }
 
 export interface MetricSeries {
@@ -504,10 +537,46 @@ export interface MetricSeries {
   values: Record<string, number[]>;
 }
 
+export interface ConnectionCount {
+  busy: number;
+  idle: number;
+}
+
+/** `at` in Unix seconds, the start of its slice; busy and idle are the slice's busiest reading. */
+export interface ConnectionPoint extends ConnectionCount {
+  at: number;
+}
+
+export interface RoleConnections {
+  role: string;
+  owner: boolean;
+  limit: number;
+  /** null when PostgreSQL could not be asked. */
+  now: ConnectionCount | null;
+  points: ConnectionPoint[];
+}
+
+/** Owner role first. */
+export interface DatabaseConnections {
+  roles: RoleConnections[];
+}
+
+export type RuleAction = "allow" | "deny" | "reject" | "limit";
+export type RuleDirection = "in" | "out";
+export type IpVersion = "both" | "v4" | "v6";
+
 export interface FirewallRule {
+  /** A port, a `low:high` range, a ufw profile name, or "Anywhere" for a rule that names no port. */
   port: string;
-  action: string;
+  protocol: string | null;
+  destination: string | null;
   from: string;
+  action: RuleAction;
+  direction: RuleDirection;
+  ip: IpVersion;
+  note: string | null;
+  /** SSH, 80 or 443 from Anywhere: the panel offers no Remove and the API refuses one. */
+  protected: boolean;
 }
 
 export interface BannedIp {
@@ -522,6 +591,8 @@ export interface KeyFingerprint {
   fingerprint: string;
   comment: string;
   kind: string;
+  /** Every account whose authorized_keys holds the key, root first. */
+  accounts: string[];
 }
 
 export interface JobStatus {
@@ -529,9 +600,43 @@ export interface JobStatus {
   error: string | null;
 }
 
+export interface Firewall {
+  enabled: boolean;
+  ssh_port: number;
+  rules: FirewallRule[];
+  persisted: boolean;
+}
+
+/** An empty `from` means Anywhere. */
+export interface NewFirewallRule {
+  port: string;
+  protocol: "tcp" | "udp" | "both";
+  from: string;
+  note: string;
+}
+
+export type BanWindow = "5m" | "10m" | "1h" | "1d";
+export type FirstBan = "10m" | "1h" | "1d" | "1w";
+
+export interface Fail2banSettings {
+  failures: number;
+  window: BanWindow;
+  first_ban: FirstBan;
+  repeat_offenders: boolean;
+}
+
+export interface Bans {
+  /** fail2ban is installed and running. */
+  on: boolean;
+  jails: string[];
+  banned: BannedIp[];
+  allowlist: string[];
+  settings: Fail2banSettings;
+}
+
 export interface Security {
-  firewall: { enabled: boolean; ssh_port: number; rules: FirewallRule[]; persisted: boolean };
-  bans: { installed: boolean; jails: string[]; banned: BannedIp[]; allowlist: string[] };
+  firewall: Firewall;
+  bans: Bans;
   updates: { enabled: boolean };
   ssh: { port: number; password_auth: boolean; keys: KeyFingerprint[] };
   jobs: { firewall: JobStatus; fail2ban: JobStatus; updates: JobStatus };

@@ -7,7 +7,8 @@ use crate::apps::provision::{self, app_dir, user_name, write_env};
 use crate::apps::{self, App, env, packages};
 use crate::events::{self, Kind};
 use crate::github::commits;
-use crate::manifest::{self, Manifest, TOML_NAME};
+use crate::manifest::{self, FileRecord, Manifest, TOML_NAME};
+use crate::release::ReleaseError;
 use crate::runtime::toolchain;
 use crate::runtime::{Phase, RuntimeKind};
 use crate::{postgres, runtime as rt};
@@ -31,8 +32,10 @@ pub struct Job {
     running: Vec<String>,
     stopped: Vec<String>,
     refused: bool,
+    packages_installed: bool,
     previous: Option<Release>,
     before_manifest: Option<App>,
+    follows: bool,
 }
 
 impl Job {
@@ -43,6 +46,7 @@ impl Job {
             .collect();
         Self {
             ctx,
+            follows: app.follow_repo_file,
             app,
             deploy,
             release_dir: None,
@@ -51,12 +55,14 @@ impl Job {
             running,
             stopped: Vec::new(),
             refused: false,
+            packages_installed: false,
             previous: None,
             before_manifest: None,
         }
     }
 
     pub async fn pipeline(&mut self) -> anyhow::Result<Outcome> {
+        self.ctx.gate.settled().await;
         if self.deploy.trigger == Trigger::Rollback {
             return self.rollback().await;
         }
@@ -125,6 +131,36 @@ impl Job {
             target.git_ref
         ))
         .await?;
+        let target_dir = PathBuf::from(&target.dir);
+        let manifest = if self.follows {
+            let work = work_dir(&target_dir, &self.app.root);
+            match manifest::read_dir(self.ctx.platform.as_ref(), &work) {
+                Ok(found) => found,
+                Err(e) => return self.refuse(format!("{e:#}")).await,
+            }
+        } else {
+            None
+        };
+        let rollback_runtime = match self
+            .resolve_rollback_runtime(&target, manifest.as_ref())
+            .await?
+        {
+            Ok(rt) => rt,
+            Err(reason) => return self.refuse(reason).await,
+        };
+        if let Some(m) = &manifest {
+            if let Some(reason) = self.missing_target(m) {
+                return self.refuse(reason).await;
+            }
+            if let Some(reason) = self.missing_variables(m).await? {
+                return self.refuse(reason).await;
+            }
+            if rollback_runtime.is_none()
+                && let Some(reason) = self.missing_toolchain(m).await?
+            {
+                return self.refuse(reason).await;
+            }
+        }
         for state in [
             DeployState::Cloning,
             DeployState::InstallingSystemPackages,
@@ -164,16 +200,173 @@ impl Job {
             )
             .await?;
         }
-        let target_dir = PathBuf::from(&target.dir);
-        self.manifest_step(&target_dir).await?;
+        self.apply_rollback_configuration(&target.git_ref, manifest, rollback_runtime)
+            .await?;
         self.tail(target).await
     }
 
-    /// The tag's own description of the app, applied when the app follows its file. A file
-    /// that names a process a domain or path still needs refuses the deploy before anything
-    /// is touched.
+    async fn resolve_rollback_runtime(
+        &self,
+        target: &Release,
+        manifest: Option<&Manifest>,
+    ) -> anyhow::Result<Result<Option<RollbackRuntime>, String>> {
+        let Some((recorded_kind, recorded_version)) = &target.runtime else {
+            return Ok(Ok(None));
+        };
+        if let Some(m) = manifest.filter(|m| m.runtime.is_some() || m.version.is_some()) {
+            let kind = m.runtime.unwrap_or(*recorded_kind);
+            let Some(version) = m
+                .version
+                .as_deref()
+                .or((kind == *recorded_kind).then_some(recorded_version.as_str()))
+            else {
+                return Ok(Err(format!(
+                    "{TOML_NAME} names the runtime {kind} without a version; add `version`."
+                )));
+            };
+            if toolchain::find(&self.ctx.state, kind, version)
+                .await?
+                .is_none()
+            {
+                return Ok(Err(missing_manifest_toolchain(kind, version)));
+            }
+            return Ok(Ok(Some(RollbackRuntime {
+                kind,
+                version: version.to_string(),
+                from_manifest: true,
+            })));
+        }
+        if toolchain::find(&self.ctx.state, *recorded_kind, recorded_version)
+            .await?
+            .is_none()
+        {
+            return Ok(Err(format!(
+                "Release {} runs on {} {recorded_version}, which is not installed. Install it from System → Runtimes, then roll back again.",
+                target.git_ref,
+                recorded_kind.label()
+            )));
+        }
+        Ok(Ok(Some(RollbackRuntime {
+            kind: *recorded_kind,
+            version: recorded_version.clone(),
+            from_manifest: false,
+        })))
+    }
+
+    async fn apply_rollback_configuration(
+        &mut self,
+        tag: &str,
+        manifest: Option<Manifest>,
+        rollback_runtime: Option<RollbackRuntime>,
+    ) -> anyhow::Result<()> {
+        if self.follows {
+            match manifest {
+                Some(mut manifest) => {
+                    let origin = match &rollback_runtime {
+                        Some(rt) => {
+                            manifest.runtime = Some(rt.kind);
+                            manifest.version = Some(rt.version.clone());
+                            if rt.from_manifest {
+                                RuntimeOrigin::ManifestAt(tag)
+                            } else {
+                                RuntimeOrigin::Release(tag)
+                            }
+                        }
+                        None => RuntimeOrigin::ManifestAt(tag),
+                    };
+                    self.apply_manifest(&manifest, origin).await?;
+                }
+                None => {
+                    self.say("No ferrum.toml in this tag; the configuration stays as it is")
+                        .await?;
+                    let empty = FileRecord::default();
+                    if let Some(rt) = rollback_runtime
+                        && (rt.kind, rt.version.as_str())
+                            != (self.app.toolchain, self.app.runtime_version.as_str())
+                    {
+                        self.apply_rollback_runtime(tag, rt, Some(Some(empty)))
+                            .await?;
+                    } else {
+                        apps::set_file_record(&self.ctx.state, &self.app.id, &empty).await?;
+                        let mut recorded = self.app.clone();
+                        recorded.file_record = Some(empty);
+                        self.before_manifest = Some(std::mem::replace(&mut self.app, recorded));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(rt) = rollback_runtime
+            && (rt.kind, rt.version.as_str())
+                != (self.app.toolchain, self.app.runtime_version.as_str())
+        {
+            self.apply_rollback_runtime(tag, rt, None).await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_rollback_runtime(
+        &mut self,
+        tag: &str,
+        rt: RollbackRuntime,
+        file_record: Option<Option<FileRecord>>,
+    ) -> anyhow::Result<()> {
+        let applied = apps::update(
+            &self.ctx.state,
+            &self.app.slug,
+            apps::AppChanges {
+                runtime: Some(rt.kind),
+                toolchain: Some(rt.kind),
+                runtime_version: Some(rt.version),
+                file_record,
+                ..apps::AppChanges::default()
+            },
+        )
+        .await?;
+        if let Some(line) = runtime_line(
+            (self.app.toolchain, &self.app.runtime_version),
+            (applied.toolchain, &applied.runtime_version),
+            RuntimeOrigin::Release(tag),
+        ) {
+            self.say(&line).await?;
+        }
+        self.before_manifest = Some(std::mem::replace(&mut self.app, applied));
+        write_env(&self.ctx.state, self.ctx.platform.as_ref(), &self.app).await
+    }
+
+    async fn apply_manifest(
+        &mut self,
+        manifest: &Manifest,
+        origin: RuntimeOrigin<'_>,
+    ) -> anyhow::Result<()> {
+        let platform = self.ctx.platform.as_ref();
+        let applied =
+            match apps::apply_manifest(&self.ctx.state, platform, &self.app, manifest).await {
+                Ok(applied) => applied,
+                Err(e) => {
+                    return self
+                        .refuse(format!("{TOML_NAME} was not accepted: {e:#}"))
+                        .await;
+                }
+            };
+        self.say(&describe_manifest(manifest, &applied)).await?;
+        if let Some(line) = runtime_line(
+            (self.app.toolchain, &self.app.runtime_version),
+            (applied.toolchain, &applied.runtime_version),
+            origin,
+        ) {
+            self.say(&line).await?;
+        }
+        self.before_manifest = Some(std::mem::replace(&mut self.app, applied));
+        write_env(&self.ctx.state, self.ctx.platform.as_ref(), &self.app).await
+    }
+
+    /// The tag's own description of the app, applied when the app followed its file as the
+    /// deploy started. A file that names a process a domain or path still needs refuses the
+    /// deploy before anything is touched.
     async fn manifest_step(&mut self, release_dir: &Path) -> anyhow::Result<()> {
-        if !self.app.follow_repo_file {
+        if !self.follows {
             return Ok(());
         }
         let work = work_dir(release_dir, &self.app.root);
@@ -183,6 +376,11 @@ impl Job {
             Ok(None) => {
                 self.say("No ferrum.toml in this tag; the configuration stays as it is")
                     .await?;
+                let empty = FileRecord::default();
+                apps::set_file_record(&self.ctx.state, &self.app.id, &empty).await?;
+                let mut recorded = self.app.clone();
+                recorded.file_record = Some(empty);
+                self.before_manifest = Some(std::mem::replace(&mut self.app, recorded));
                 return Ok(());
             }
             Err(e) => return self.refuse(format!("{e:#}")).await,
@@ -196,20 +394,8 @@ impl Job {
         if let Some(reason) = self.missing_toolchain(&manifest).await? {
             return self.refuse(reason).await;
         }
-        let platform = self.ctx.platform.as_ref();
-        let applied =
-            match apps::apply_manifest(&self.ctx.state, platform, &self.app, &manifest).await {
-                Ok(applied) => applied,
-                Err(e) => {
-                    return self
-                        .refuse(format!("{TOML_NAME} was not accepted: {e:#}"))
-                        .await;
-                }
-            };
-        self.say(&describe_manifest(&manifest, &applied)).await?;
-        self.before_manifest = Some(std::mem::replace(&mut self.app, applied));
-        write_env(&self.ctx.state, self.ctx.platform.as_ref(), &self.app).await?;
-        Ok(())
+        self.apply_manifest(&manifest, RuntimeOrigin::Manifest)
+            .await
     }
 
     /// A required variable with neither a value nor a default; the deploy stops before anything
@@ -263,14 +449,12 @@ impl Job {
         {
             return Ok(None);
         }
-        Ok(Some(format!(
-            "{TOML_NAME} asks for {kind} {version}, which is not installed; install it on the Runtimes page."
-        )))
+        Ok(Some(missing_manifest_toolchain(kind, version)))
     }
 
     /// A served domain or a stored path pointing at a process the file no longer names.
     fn missing_target(&self, manifest: &Manifest) -> Option<String> {
-        if !manifest.states_processes() {
+        if !manifest.record.processes {
             return None;
         }
         let named = |name: &str| manifest.processes.iter().any(|p| p.name == name);
@@ -296,7 +480,7 @@ impl Job {
         None
     }
 
-    async fn refuse(&mut self, reason: String) -> anyhow::Result<()> {
+    async fn refuse<T>(&mut self, reason: String) -> anyhow::Result<T> {
         self.refused = true;
         events::emit(
             &self.ctx.state,
@@ -419,6 +603,9 @@ impl Job {
                         .collect(),
                 ),
                 routes: Some(before.routes.iter().map(apps::NewRoute::from).collect()),
+                packages: (!self.packages_installed).then(|| before.packages.clone()),
+                file_record: Some(before.file_record.clone()),
+                upload_limit: Some(before.upload_limit.clone()),
                 ..apps::AppChanges::default()
             },
         )
@@ -444,6 +631,11 @@ impl Job {
             );
         }
         if !platform.file_exists(Path::new(GIT)) {
+            let gate = self.ctx.gate.clone();
+            let (_apt, _) = match gate.apt().await {
+                Ok(held) => held,
+                Err(e) => return self.refuse(e.to_string()).await,
+            };
             self.say("Installing git").await?;
             platform
                 .install_packages(&["git"])
@@ -532,19 +724,42 @@ impl Job {
                 .skip(DeployState::InstallingSystemPackages, "no system packages")
                 .await;
         }
+        let missing = packages::missing(self.ctx.platform.as_ref(), &self.app.packages)
+            .context("checking system packages")?;
+        if missing.is_empty() {
+            return self
+                .skip(
+                    DeployState::InstallingSystemPackages,
+                    &format!("all {} packages already present", self.app.packages.len()),
+                )
+                .await;
+        }
         self.enter(DeployState::InstallingSystemPackages).await?;
-        let resolved: Vec<String> = self
-            .app
-            .packages
+        if let Err(e) = self.ctx.gate.known() {
+            return self.refuse(e.to_string()).await;
+        }
+        let resolved: Vec<String> = missing
             .iter()
             .flat_map(|p| self.ctx.platform.resolve_package(p))
             .collect();
         self.say(&format!("Installing {}", resolved.join(", ")))
             .await?;
-        let preexisting = packages::install(self.ctx.platform.as_ref(), &self.app.packages)
-            .context("installing system packages")?;
+        let preexisting = match packages::install(
+            self.ctx.platform.as_ref(),
+            &self.ctx.gate,
+            &self.app.packages,
+        )
+        .await
+        {
+            Ok(preexisting) => preexisting,
+            Err(e) if e.downcast_ref::<ReleaseError>().is_some() => {
+                return self.refuse(e.to_string()).await;
+            }
+            Err(e) => return Err(e).context("installing system packages"),
+        };
+        self.packages_installed = true;
         packages::record(&self.ctx.state, &self.app.packages, &preexisting).await?;
-        let count = self.app.packages.len();
+        let count = missing.len();
         let note = if count == 1 {
             "1 package".to_string()
         } else {
@@ -1051,7 +1266,10 @@ fn describe_manifest(manifest: &Manifest, applied: &App) -> String {
             tail.push_str(&format!(", {optional} optional"));
         }
     }
-    if !manifest.states_processes() {
+    if let Some(limit) = &manifest.upload_limit {
+        tail.push_str(&format!("; uploads up to {}", limit.display()));
+    }
+    if !manifest.record.processes && manifest.record.start.is_none() {
         return format!("{file} read; it names no processes, so the list stays as it is{tail}");
     }
     let processes: Vec<String> = applied
@@ -1073,6 +1291,52 @@ fn describe_manifest(manifest: &Manifest, applied: &App) -> String {
         processes.join(", "),
         paths.join(", ")
     )
+}
+
+struct RollbackRuntime {
+    kind: RuntimeKind,
+    version: String,
+    from_manifest: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeOrigin<'a> {
+    Manifest,
+    ManifestAt(&'a str),
+    Release(&'a str),
+}
+
+fn missing_manifest_toolchain(kind: RuntimeKind, version: &str) -> String {
+    format!(
+        "{TOML_NAME} asks for {} {version}, which is not installed. Install it from System → Runtimes, then deploy again.",
+        kind.label()
+    )
+}
+
+/// `None` when the runtime did not change.
+fn runtime_line(
+    before: (RuntimeKind, &str),
+    after: (RuntimeKind, &str),
+    origin: RuntimeOrigin<'_>,
+) -> Option<String> {
+    if before == after {
+        return None;
+    }
+    let new = if before.0 == after.0 {
+        after.1.to_string()
+    } else {
+        format!("{} {}", after.0.label(), after.1)
+    };
+    let from = match origin {
+        RuntimeOrigin::Manifest => format!("from {TOML_NAME}"),
+        RuntimeOrigin::ManifestAt(tag) => format!("from {TOML_NAME} at {tag}"),
+        RuntimeOrigin::Release(tag) => format!("from release {tag}"),
+    };
+    Some(format!(
+        "Runtime: {} {} → {new}, {from}",
+        before.0.label(),
+        before.1
+    ))
 }
 
 /// A sentence for an exit that is not success, or `None` for status 0.
@@ -1130,6 +1394,73 @@ mod tests {
         assert!(!looks_like_sha("release"));
         assert!(!looks_like_sha("abc"));
         assert!(looks_like_sha("deadbee"));
+    }
+
+    #[test]
+    fn the_runtime_line_names_a_changed_version_or_kind_and_nothing_else() {
+        assert_eq!(
+            runtime_line(
+                (RuntimeKind::Bun, "1.4.4"),
+                (RuntimeKind::Bun, "1.4.2"),
+                RuntimeOrigin::Manifest,
+            )
+            .as_deref(),
+            Some("Runtime: Bun 1.4.4 → 1.4.2, from ferrum.toml")
+        );
+        assert_eq!(
+            runtime_line(
+                (RuntimeKind::Node, "22.11.0"),
+                (RuntimeKind::Bun, "1.4.5"),
+                RuntimeOrigin::Manifest,
+            )
+            .as_deref(),
+            Some("Runtime: Node 22.11.0 → Bun 1.4.5, from ferrum.toml")
+        );
+        assert_eq!(
+            runtime_line(
+                (RuntimeKind::Bun, "1.4.5"),
+                (RuntimeKind::Bun, "1.4.4"),
+                RuntimeOrigin::ManifestAt("0.3.2"),
+            )
+            .as_deref(),
+            Some("Runtime: Bun 1.4.5 → 1.4.4, from ferrum.toml at 0.3.2")
+        );
+        assert_eq!(
+            runtime_line(
+                (RuntimeKind::Bun, "1.4.5"),
+                (RuntimeKind::Bun, "1.4.4"),
+                RuntimeOrigin::Release("0.3.2"),
+            )
+            .as_deref(),
+            Some("Runtime: Bun 1.4.5 → 1.4.4, from release 0.3.2")
+        );
+        assert_eq!(
+            runtime_line(
+                (RuntimeKind::Bun, "1.4.5"),
+                (RuntimeKind::Bun, "1.4.5"),
+                RuntimeOrigin::Manifest,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_ferrum_toml_line_names_the_upload_limit_only_when_the_file_sets_it() {
+        let app = crate::apps::tests::app("ledger");
+        let line = |text: &str| {
+            let m = manifest::from_toml(&manifest::parse_toml(text).unwrap()).unwrap();
+            describe_manifest(&m, &app)
+        };
+        let set = line("upload_limit = \"600M\"\n");
+        assert!(set.ends_with("; uploads up to 600 MB"), "{set}");
+        let with_processes =
+            line("upload_limit = \"2G\"\n[processes.web]\nstart = \"bun run start\"\n");
+        assert!(
+            with_processes.ends_with("; uploads up to 2 GB"),
+            "{with_processes}"
+        );
+        let silent = line("build = \"bun run build\"\n");
+        assert!(!silent.contains("uploads"), "{silent}");
     }
 
     #[test]

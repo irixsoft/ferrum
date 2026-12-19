@@ -1,6 +1,7 @@
 use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::AppState;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State as Extract};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get};
@@ -62,9 +63,10 @@ async fn list(Extract(app): Extract<AppState>, _: Caller) -> ApiResult<Json<Vec<
 async fn create(
     Extract(app): Extract<AppState>,
     caller: Caller,
-    Json(body): Json<NewToken>,
+    body: Result<Json<NewToken>, JsonRejection>,
 ) -> ApiResult<Json<Minted>> {
     caller.person()?;
+    let Json(body) = body?;
     let name = body.name.trim();
     if name.is_empty() {
         return Err(ApiError::bad_request("A token needs a name."));

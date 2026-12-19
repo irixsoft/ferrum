@@ -5,7 +5,7 @@ use serde::Serialize;
 #[folder = "../../help/"]
 struct Files;
 
-const ORDER: [&str; 8] = [
+const ORDER: [&str; 9] = [
     "ferrum-toml",
     "processes",
     "domains",
@@ -14,6 +14,7 @@ const ORDER: [&str; 8] = [
     "wildcards",
     "notifications",
     "connect-from-your-machine",
+    "upgrading-ubuntu",
 ];
 
 #[derive(Debug, Clone, Serialize)]

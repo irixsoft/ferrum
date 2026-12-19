@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use detect::{
-    Arch, HostInfo, OsRelease, Unsupported, check_supported, detect, parse_os_release,
+    Arch, HostInfo, KNOWN_RELEASES, KnownRelease, OsRelease, Unsupported, check_supported, detect,
+    known_release, parse_os_release, read_host,
 };
 pub use exec::{Exit, Stream};
 pub use fake::FakePlatform;
@@ -62,11 +63,61 @@ pub struct DiskUsage {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    Allow,
+    Deny,
+    Reject,
+    Limit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    In,
+    Out,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpVersion {
+    Both,
+    V4,
+    V6,
+}
+
+/// ufw's `log` and `log-all`, which a delete must repeat for ufw to find the rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleLog {
+    Log,
+    LogAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FirewallRule {
+    /// A port, a `low:high` range, a profile name, or `Anywhere` for a rule that names no port.
     pub port: String,
-    pub action: String,
+    pub protocol: Option<String>,
+    pub destination: Option<String>,
     pub from: String,
+    pub action: RuleAction,
+    pub direction: Direction,
+    pub ip: IpVersion,
+    pub note: Option<String>,
+    #[serde(skip)]
+    pub log: Option<RuleLog>,
+}
+
+impl FirewallRule {
+    pub fn same_rule(&self, other: &FirewallRule) -> bool {
+        self.port == other.port
+            && self.protocol == other.protocol
+            && self.destination == other.destination
+            && self.from == other.from
+            && self.action == other.action
+            && self.direction == other.direction
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -88,6 +139,17 @@ pub struct KeyFingerprint {
     pub fingerprint: String,
     pub comment: String,
     pub kind: String,
+    /// Every account whose authorized_keys holds the key, root first.
+    pub accounts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AptSource {
+    pub name: String,
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub suite: Option<String>,
+    pub signed_by: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -140,9 +202,14 @@ impl ServiceAction {
 pub trait Platform: Send + Sync {
     fn resolve_package(&self, name: &str) -> Vec<String>;
     fn install_packages(&self, names: &[&str]) -> Result<(), PlatformError>;
+    fn upgrade_packages(&self, names: &[&str]) -> Result<(), PlatformError>;
     fn installed_packages(&self, names: &[&str]) -> Result<Vec<String>, PlatformError>;
     fn remove_packages(&self, names: &[&str]) -> Result<(), PlatformError>;
     fn add_apt_repo(&self, name: &str, key_url: &str, line: &str) -> Result<(), PlatformError>;
+    fn apt_sources(&self) -> Result<Vec<AptSource>, PlatformError>;
+    fn write_apt_source(&self, name: &str, line: &str) -> Result<(), PlatformError>;
+    fn fetch_apt_key(&self, name: &str, key_url: &str) -> Result<(), PlatformError>;
+    fn apt_update(&self) -> Result<(), PlatformError>;
     fn service(&self, action: ServiceAction, unit: &str) -> Result<(), PlatformError>;
     fn service_is_active(&self, unit: &str) -> bool;
     /// Whether anything on the host, Ferrum's or not, already listens on the port.
@@ -268,6 +335,12 @@ pub trait Platform: Send + Sync {
     fn ufw_status(&self) -> Result<Option<Vec<FirewallRule>>, PlatformError>;
     /// Default deny in, allow out, then one `allow` per rule in the order given, then enable.
     fn ufw_apply(&self, allow: &[&str]) -> Result<(), PlatformError>;
+    /// One ufw call, the note as its comment; ufw takes the IP families from the source, not `ip`.
+    fn ufw_add(&self, rule: &FirewallRule) -> Result<(), PlatformError>;
+    /// Deletes by rule spec, never by number: a rule from Anywhere loses both halves in one call.
+    fn ufw_delete(&self, rule: &FirewallRule) -> Result<(), PlatformError>;
+    /// The ports `ufw app info <profile>` lists, as ufw writes them: `22/tcp`, `80,443/tcp`.
+    fn ufw_app_ports(&self, profile: &str) -> Result<Vec<String>, PlatformError>;
     fn ufw_enable(&self) -> Result<(), PlatformError>;
     fn iptables_restore(&self, rules: &str) -> Result<(), PlatformError>;
     fn iptables_flush(&self) -> Result<(), PlatformError>;
@@ -276,6 +349,7 @@ pub trait Platform: Send + Sync {
     fn fail2ban_jails(&self) -> Result<Vec<String>, PlatformError>;
     fn fail2ban_bans(&self, jail: &str) -> Result<Vec<Ban>, PlatformError>;
     fn fail2ban_unban(&self, jail: &str, ip: &str) -> Result<(), PlatformError>;
+    fn fail2ban_check(&self) -> Result<(), PlatformError>;
     fn sshd_effective(&self) -> Result<Sshd, PlatformError>;
     fn sshd_test(&self) -> Result<(), PlatformError>;
     fn authorized_keys(&self) -> Result<Vec<KeyFingerprint>, PlatformError>;

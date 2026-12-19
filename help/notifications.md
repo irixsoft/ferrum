@@ -8,6 +8,7 @@ Ferrum keeps a list of events under the bell, and can push the important ones to
 - A deploy went live.
 - Something broke on its own: a process systemd could not bring back, a certificate that could not be renewed, a Redis instance that failed to start.
 - A Ferrum update is available.
+- The repair after an Ubuntu upgrade finished, or one of its steps failed.
 
 Each kind has its own switch under Settings › About › Notifications. Everything else, such as a package dropped from `ferrum.toml` or a route removed, stays in the list without a push.
 

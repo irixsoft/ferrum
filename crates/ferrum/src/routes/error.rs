@@ -1,4 +1,5 @@
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
@@ -53,6 +54,18 @@ impl From<anyhow::Error> for ApiError {
             StatusCode::INTERNAL_SERVER_ERROR,
             "Something went wrong. Check the service log.",
         )
+    }
+}
+
+impl From<JsonRejection> for ApiError {
+    fn from(e: JsonRejection) -> Self {
+        Self::new(e.status(), e.body_text())
+    }
+}
+
+impl From<ferrum_core::release::ReleaseError> for ApiError {
+    fn from(e: ferrum_core::release::ReleaseError) -> Self {
+        Self::conflict(e.to_string())
     }
 }
 

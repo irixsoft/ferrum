@@ -30,7 +30,25 @@ jobs:
 
   check:
     needs: panel
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    env:
+      FERRUM_TEST_POSTGRES: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -41,8 +59,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
+      - run: psql --version
       - run: cargo test --workspace
       - name: Host calls stay in ferrum-platform
         run: |
@@ -53,6 +74,85 @@ jobs:
       - name: Ferrum's own tooling is Bun only
         run: |
           ! grep -rn "\bnpm \|\bnpx \|\bnode " web/package.json web/scripts .github/workflows
+
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install ziglang
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: host-x86_64-musl
+      - run: cargo install cargo-zigbuild --locked
+      - name: Build static host test binary
+        run: |
+          set -o pipefail
+          bin=$(cargo zigbuild --target x86_64-unknown-linux-musl -p ferrum-core --test host --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "host" and .executable != null) | .executable')
+          test -n "$bin"
+          cp "$bin" target/host-tests
+          chmod 755 target/host-tests
+          file target/host-tests | tee /dev/stderr | grep -q "statically linked"
+      - name: Ubuntu 22.04
+        run: |
+          mkdir -p host-artifacts/22.04
+          docker run --rm --privileged \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            -v "$PWD/target/host-tests:/usr/local/bin/host-tests:ro" \
+            -v "$PWD/host-artifacts/22.04:/artifacts" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e FERRUM_HOST_TESTS=1 \
+            -e FERRUM_HOST_ARTIFACTS=/artifacts \
+            ubuntu:22.04 \
+            sh -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates curl fail2ban iptables nginx openssh-server
+              /usr/local/bin/host-tests --nocapture --test-threads=1
+            '
+      - name: Ubuntu 24.04
+        run: |
+          mkdir -p host-artifacts/24.04
+          docker run --rm --privileged \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            -v "$PWD/target/host-tests:/usr/local/bin/host-tests:ro" \
+            -v "$PWD/host-artifacts/24.04:/artifacts" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e FERRUM_HOST_TESTS=1 \
+            -e FERRUM_HOST_ARTIFACTS=/artifacts \
+            ubuntu:24.04 \
+            sh -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates curl fail2ban iptables nginx openssh-server
+              /usr/local/bin/host-tests --nocapture --test-threads=1
+            '
+      - name: Ubuntu 26.04
+        run: |
+          mkdir -p host-artifacts/26.04
+          docker run --rm --privileged \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            -v "$PWD/target/host-tests:/usr/local/bin/host-tests:ro" \
+            -v "$PWD/host-artifacts/26.04:/artifacts" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e FERRUM_HOST_TESTS=1 \
+            -e FERRUM_HOST_ARTIFACTS=/artifacts \
+            ubuntu:26.04 \
+            sh -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates curl fail2ban iptables nginx openssh-server
+              /usr/local/bin/host-tests --nocapture --test-threads=1
+            '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: host-ufw-status
+          path: host-artifacts
+          if-no-files-found: ignore
 
   shell:
     runs-on: ubuntu-24.04

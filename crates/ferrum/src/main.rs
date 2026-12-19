@@ -30,10 +30,14 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", cli::version_line());
             Ok(())
         }
-        cli::Command::Doctor => match ferrum_platform::detect() {
+        cli::Command::Doctor => match ferrum_platform::read_host() {
             Ok(info) => {
                 println!("host    {} ({})", info.pretty_name, info.arch.as_str());
+                println!("release {}", doctor_release_line(&info, cli::VERSION));
                 println!("ferrum  {}", cli::version_line());
+                if ferrum_platform::check_supported(&info).is_err() {
+                    std::process::exit(1);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -147,6 +151,34 @@ fn need_token() -> String {
     }
 }
 
+fn doctor_release_line(info: &ferrum_platform::HostInfo, ferrum_version: &str) -> String {
+    if info.distro_id == "ubuntu" {
+        if let Some(release) =
+            ferrum_platform::known_release(&info.codename).filter(|r| r.version == info.version_id)
+        {
+            return format!(
+                "Ubuntu {} LTS ({}) — supported",
+                release.version, release.codename
+            );
+        }
+        return if info.codename.is_empty() {
+            format!(
+                "Ubuntu {} — not supported by Ferrum {ferrum_version}",
+                info.version_id
+            )
+        } else {
+            format!(
+                "Ubuntu {} ({}) — not supported by Ferrum {ferrum_version}",
+                info.version_id, info.codename
+            )
+        };
+    }
+    format!(
+        "{} — not supported by Ferrum {ferrum_version}",
+        info.pretty_name
+    )
+}
+
 fn report<T>(result: anyhow::Result<T>) -> T {
     match result {
         Ok(value) => value,
@@ -154,5 +186,38 @@ fn report<T>(result: anyhow::Result<T>) -> T {
             eprintln!("\n  {e:#}\n");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_platform::{Arch, HostInfo};
+
+    #[test]
+    fn doctor_release_line_names_supported_and_unknown_releases() {
+        let supported = HostInfo {
+            distro_id: "ubuntu".into(),
+            version_id: "26.04".into(),
+            codename: "resolute".into(),
+            arch: Arch::X86_64,
+            pretty_name: "Ubuntu 26.04 LTS".into(),
+        };
+        assert_eq!(
+            doctor_release_line(&supported, "0.2.6"),
+            "Ubuntu 26.04 LTS (resolute) — supported"
+        );
+
+        let unknown = HostInfo {
+            distro_id: "ubuntu".into(),
+            version_id: "25.10".into(),
+            codename: "questing".into(),
+            arch: Arch::X86_64,
+            pretty_name: "Ubuntu 25.10".into(),
+        };
+        assert_eq!(
+            doctor_release_line(&unknown, "0.2.6"),
+            "Ubuntu 25.10 (questing) — not supported by Ferrum 0.2.6"
+        );
     }
 }

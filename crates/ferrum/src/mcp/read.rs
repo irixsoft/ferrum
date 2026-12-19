@@ -134,13 +134,10 @@ impl Ferrum {
             async {
                 let found = apps::find(&self.state, &args.slug).await?;
                 let source = logs::source(args.source.as_deref())?;
-                let process = match &args.process {
-                    Some(name) => name.clone(),
-                    None => found
-                        .command_processes()
-                        .next()
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| "web".into()),
+                let process = if source == ferrum_core::logs::Source::App {
+                    logs::process_of(&found, args.process.as_deref())?
+                } else {
+                    String::new()
                 };
                 let lines = args.lines.unwrap_or(DEFAULT_LINES).clamp(1, MAX_LINES);
                 Ok::<_, ApiError>(ferrum_core::logs::tail(
@@ -233,9 +230,13 @@ impl Ferrum {
         finish(
             async {
                 let build = crate::routes::version::build();
-                let host =
-                    ferrum_core::host::status(&self.state.db, self.state.platform.as_ref(), &build)
-                        .await?;
+                let host = ferrum_core::host::status(
+                    &self.state.db,
+                    self.state.platform.as_ref(),
+                    &build,
+                    self.state.gate.release(),
+                )
+                .await?;
                 let mut value = serde_json::to_value(host).map_err(anyhow::Error::from)?;
                 match crate::routes::security::view(&self.state).await {
                     Ok(security) => {

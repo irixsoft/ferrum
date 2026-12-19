@@ -46,9 +46,10 @@ async fn create(
 
 async fn remove(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     dns_providers::remove(&app.db, &id).await.map_err(refused)?;
     Ok(StatusCode::NO_CONTENT)
 }

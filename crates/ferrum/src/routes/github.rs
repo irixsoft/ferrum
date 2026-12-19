@@ -52,9 +52,10 @@ struct Callback {
 /// The body is optional: the personal App needs nothing, an organisation names itself.
 async fn connect(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     body: Bytes,
 ) -> ApiResult<Json<Handoff>> {
+    caller.person()?;
     let wanted: Connect = if body.trim_ascii().is_empty() {
         Connect::default()
     } else {
@@ -112,6 +113,9 @@ async fn callback(Extract(app): Extract<AppState>, Query(query): Query<Callback>
 async fn exchange(app: &AppState, query: Callback) -> Result<(), Failed> {
     let state = query.state.unwrap_or_default();
     let code = query.code.filter(|c| !c.is_empty()).ok_or(Failed::NoCode)?;
+    if !manifest::valid_code(&code) {
+        return Err(Failed::Refused);
+    }
 
     if !manifest::consume_state(&app.db, &state).await? {
         return Err(Failed::Expired);
@@ -146,8 +150,14 @@ async fn tags(
     _: Caller,
     Path((owner, repo)): Path<(String, String)>,
 ) -> ApiResult<Json<Vec<github::refs::Tag>>> {
+    let repository = format!("{owner}/{repo}");
+    if !ferrum_core::apps::valid_repository(&repository) {
+        return Err(ApiError::bad_request(
+            "The repository must be named owner/repo.",
+        ));
+    }
     app.github
-        .tags(&app.db, &format!("{owner}/{repo}"))
+        .tags(&app.db, &repository)
         .await
         .map(Json)
         .map_err(reachable)
@@ -165,9 +175,10 @@ pub(crate) fn reachable(e: anyhow::Error) -> ApiError {
 
 async fn remove(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(app_id): Path<i64>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     if !github::disconnect(&app.db, app_id).await? {
         return Err(ApiError::not_found("No such connection."));
     }

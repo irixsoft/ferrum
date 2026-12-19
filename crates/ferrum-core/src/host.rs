@@ -1,6 +1,7 @@
 use crate::apps;
 use crate::deploy::{self, Outcome};
 use crate::metrics::{self, HOST};
+use crate::release::{HostRelease, banner_sentence};
 use crate::security::{bans, firewall, sshd_or_default};
 use crate::state::State;
 use crate::{acme, certs, postgres, redis, setup};
@@ -46,10 +47,38 @@ pub struct HostStatus {
     pub disk_total_gb: f64,
     pub certificates_staging: bool,
     pub checklist_hidden: bool,
+    pub release: Release,
     pub services: Vec<Service>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Release {
+    pub version: String,
+    pub codename: String,
+    pub known: bool,
+    pub banner: Option<String>,
+    pub upgrade_notice: bool,
+}
+
 const CHECKLIST_HIDDEN: &str = "panel.checklist_hidden";
+const UPGRADE_NOTICE_HIDDEN: &str = "host.upgrade_notice_hidden";
+const UPGRADE_NOTICE_ON: &str = "24.04";
+
+pub async fn release(state: &State, host: &HostRelease) -> anyhow::Result<Release> {
+    let on_notice_release = host.known.is_some_and(|k| k.version == UPGRADE_NOTICE_ON);
+    let hidden = state.get_setting(UPGRADE_NOTICE_HIDDEN).await?.as_deref() == Some("true");
+    Ok(Release {
+        version: host.version.clone(),
+        codename: host.codename.clone(),
+        known: host.known.is_some(),
+        banner: host.known.is_none().then(|| banner_sentence(&host.version)),
+        upgrade_notice: on_notice_release && !hidden,
+    })
+}
+
+pub async fn hide_upgrade_notice(state: &State) -> anyhow::Result<()> {
+    state.set_setting(UPGRADE_NOTICE_HIDDEN, "true").await
+}
 
 pub async fn checklist_hidden(state: &State) -> anyhow::Result<bool> {
     Ok(state.get_setting(CHECKLIST_HIDDEN).await?.as_deref() == Some("true"))
@@ -102,6 +131,7 @@ pub async fn status(
     state: &State,
     platform: &dyn Platform,
     build: &Build,
+    host: &HostRelease,
 ) -> anyhow::Result<HostStatus> {
     let mem = platform.proc_meminfo()?;
     let disk = platform.disk_usage(&state.data_dir).unwrap_or_else(|e| {
@@ -131,6 +161,7 @@ pub async fn status(
         disk_total_gb: gb(disk.total_bytes),
         certificates_staging: staging,
         checklist_hidden: checklist_hidden(state).await?,
+        release: release(state, host).await?,
         services: services(state, platform)
             .await?
             .into_iter()
@@ -181,7 +212,7 @@ pub async fn services(state: &State, platform: &dyn Platform) -> anyhow::Result<
         hardening_row(
             "fail2ban",
             bans::status(state, platform).await.map(|b| {
-                b.installed.then(|| {
+                b.on.then(|| {
                     format!(
                         "{}, {} banned",
                         plural(b.jails.len(), "jail"),
@@ -337,7 +368,8 @@ mod tests {
             .await
             .unwrap();
         p.set_active("nginx");
-        let s = status(&state, &p, &build()).await.unwrap();
+        let noble = HostRelease::from_known(ferrum_platform::known_release("noble").unwrap());
+        let s = status(&state, &p, &build(), &noble).await.unwrap();
         assert_eq!(s.hostname, "panel.example.com");
         assert_eq!(s.os, "Ubuntu 24.04 LTS");
         assert_eq!(s.uptime_secs, 3600);

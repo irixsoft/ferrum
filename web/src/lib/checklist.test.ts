@@ -4,7 +4,13 @@ import type { Security, User } from "@/types/api";
 
 const security = (on: boolean): Security => ({
   firewall: { enabled: on, ssh_port: 22, rules: [], persisted: false },
-  bans: { installed: on, jails: [], banned: [], allowlist: [] },
+  bans: {
+    on,
+    jails: [],
+    banned: [],
+    allowlist: [],
+    settings: { failures: 3, window: "10m", first_ban: "1h", repeat_offenders: true },
+  },
   updates: { enabled: on },
   ssh: { port: 22, password_auth: true, keys: [] },
   jobs: {

@@ -10,17 +10,22 @@ import type {
   BuildLimits,
   BuildSettings,
   Database,
+  DatabaseConnections,
   DatabaseRole,
   Deploy,
   DeployOutcome,
   Detected,
   Enrolled,
   EnvChange,
+  Fail2banSettings,
+  Firewall,
+  FirewallRule,
   GithubHandoff,
   GithubRepo,
   GithubStatus,
   GithubTag,
   HostStatus,
+  InstalledToolchain,
   LogLine,
   LogSource,
   Me,
@@ -30,6 +35,7 @@ import type {
   NewApp,
   LabelChanges,
   NewDatabase,
+  NewFirewallRule,
   NewRole,
   NginxFiles,
   PackageRemoval,
@@ -140,6 +146,7 @@ export const keys = {
   help: ["help"] as const,
   helpTopic: (slug: string) => ["help", slug] as const,
   roles: (name: string) => ["databases", name, "roles"] as const,
+  connections: (name: string, range: MetricRange) => ["databases", name, "connections", range] as const,
 };
 
 export function useMe(enabled = true) {
@@ -290,6 +297,15 @@ export function useMetrics(scope: string, range: MetricRange) {
   return useQuery({
     queryKey: keys.metrics(scope, range),
     queryFn: () => request<MetricSeries>(path),
+    refetchInterval: 30_000,
+  });
+}
+
+/** Every role of the database with its connections now and its chart over `range`. */
+export function useConnections(database: string, range: MetricRange) {
+  return useQuery({
+    queryKey: keys.connections(database, range),
+    queryFn: () => request<DatabaseConnections>(`/databases/${database}/connections?range=${range}`),
     refetchInterval: 30_000,
   });
 }
@@ -654,9 +670,34 @@ export function useHideChecklist() {
   );
 }
 
+export function useHideUpgradeNotice() {
+  return useInvalidating(keys.host, () => request<void>("/host/upgrade-notice/hide", { method: "POST" }));
+}
+
 export const useEnableFirewall = () => hardening("firewall");
 export const useEnableFail2ban = () => hardening("fail2ban");
 export const useEnableUpdates = () => hardening("updates");
+
+/** The answer is the re-read rule list; a refusal re-reads it too. */
+function useFirewallWrite<T>(send: (input: T) => Promise<Firewall>) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: send,
+    onSuccess: (firewall) => {
+      client.setQueryData<Security>(keys.security, (s) => (s ? { ...s, firewall } : s));
+      return client.invalidateQueries({ queryKey: keys.host });
+    },
+    onError: () => client.invalidateQueries({ queryKey: keys.security }),
+  });
+}
+
+export const useAddFirewallRule = () =>
+  useFirewallWrite((rule: NewFirewallRule) => request<Firewall>("/security/firewall/rules", body(rule)));
+
+export const useRemoveFirewallRule = () =>
+  useFirewallWrite((rule: FirewallRule) =>
+    request<Firewall>("/security/firewall/rules", body(rule, "DELETE")),
+  );
 
 export function useUnban() {
   return useInvalidating([keys.security, keys.host], (ip: string) =>
@@ -664,9 +705,28 @@ export function useUnban() {
   );
 }
 
-export function useAllowlist() {
-  return useInvalidating(keys.security, (ip: string) => request<void>("/security/allowlist", body({ ip })));
+/** The answer is the re-read security view; a refusal re-reads it too. */
+function useBansWrite<T>(send: (input: T) => Promise<Security>) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: send,
+    onSuccess: (security) => client.setQueryData(keys.security, security),
+    onError: () => client.invalidateQueries({ queryKey: keys.security }),
+  });
 }
+
+export const useAllowlist = () =>
+  useBansWrite((ip: string) => request<Security>("/security/allowlist", body({ ip })));
+
+export const useRemoveAllowlistEntry = () =>
+  useBansWrite((entry: string) =>
+    request<Security>(`/security/allowlist/${encodeURIComponent(entry)}`, { method: "DELETE" }),
+  );
+
+export const useSaveFail2banSettings = () =>
+  useBansWrite((settings: Fail2banSettings) =>
+    request<Security>("/security/fail2ban/settings", body(settings, "PUT")),
+  );
 
 export function useDisablePasswords() {
   return useInvalidating(keys.security, (name: string) =>
@@ -811,6 +871,16 @@ export async function resolveVersion(kind: Toolchain, wanted: string | null): Pr
   const query = wanted ? `?version=${encodeURIComponent(wanted)}` : "";
   const { version } = await request<{ version: string }>(`/runtimes/${kind}/resolve${query}`);
   return version;
+}
+
+/** Any answer re-reads the list: a stale row's 404 drops it, a 409 brings its reasons. */
+export function useRemoveRuntime() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ kind, version }: Pick<InstalledToolchain, "kind" | "version">) =>
+      request<void>(`/runtimes/${kind}/${version}`, { method: "DELETE" }),
+    onSettled: () => client.invalidateQueries({ queryKey: keys.runtimes }),
+  });
 }
 
 /** The install streams progress over SSE, and `EventSource` cannot POST. */

@@ -122,8 +122,16 @@ pub(crate) async fn queue(
     git_ref: Option<&str>,
     trigger: Trigger,
 ) -> ApiResult<Deploy> {
+    let wanted = git_ref.map(str::trim).filter(|r| !r.is_empty());
+    if let Some(r) = wanted
+        && !apps::valid_git_ref(r)
+    {
+        return Err(ApiError::bad_request(
+            "Choose a valid branch, tag or commit.",
+        ));
+    }
     app.deployer
-        .queue_ref(found, git_ref, trigger)
+        .queue_ref(found, wanted, trigger)
         .await
         .map_err(github_error)
 }
@@ -167,9 +175,10 @@ fn github_error(e: anyhow::Error) -> ApiError {
 
 async fn cancel(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let found = find_deploy(&app, &id).await?;
     if found.state != Some(deploy::DeployState::Queued) {
         return Err(ApiError::conflict(
@@ -208,9 +217,10 @@ async fn rollback(
 
 async fn restore(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let snapshot = snapshots::by_id(&app.db, &id)
         .await?
         .ok_or_else(|| ApiError::not_found("No such snapshot."))?;

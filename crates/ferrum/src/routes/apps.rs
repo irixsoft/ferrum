@@ -1,6 +1,7 @@
 use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::AppState;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State as Extract};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get};
@@ -8,7 +9,9 @@ use ferrum_core::apps::domains::{self, DomainChange, NewDomain};
 use ferrum_core::apps::{self, App, AppChanges, AppError, NewApp, env, packages, provision};
 use ferrum_core::deploy::{self, Outcome, maintenance, releases};
 use ferrum_core::detect::{self, DetectError, Detected};
+use ferrum_core::manifest::{self, FileRecord, TOML_NAME};
 use ferrum_core::redis::{self, RedisError};
+use ferrum_core::release::ReleaseError;
 use ferrum_core::runtime::toolchain;
 use ferrum_core::{certs, github, metrics, postgres};
 use ferrum_platform::ServiceAction;
@@ -134,6 +137,21 @@ async fn inspect(
     _: Caller,
     Json(body): Json<Inspect>,
 ) -> ApiResult<Json<Detected>> {
+    if !apps::valid_repository(&body.repository) {
+        return Err(ApiError::bad_request(
+            "The repository must be named owner/repo.",
+        ));
+    }
+    if !apps::valid_git_ref(&body.git_ref) {
+        return Err(ApiError::bad_request(
+            "Choose a valid branch, tag or commit.",
+        ));
+    }
+    if !apps::processes::valid_dir(&body.root) {
+        return Err(ApiError::bad_request(
+            "The root directory is relative to the repository.",
+        ));
+    }
     detect::inspect(
         &app.github,
         &app.db,
@@ -158,10 +176,36 @@ async fn inspect(
     })
 }
 
+/// What the tag's ferrum.toml states, `{}` when the tag has none and `None` when it could not
+/// be read.
+async fn record_at_tag(app: &AppState, new: &NewApp) -> Option<FileRecord> {
+    let root = new.root.trim_matches('/');
+    let path = match root {
+        "" => TOML_NAME.to_string(),
+        _ => format!("{root}/{TOML_NAME}"),
+    };
+    let read = app
+        .github
+        .file(&app.db, &new.repository, &new.git_ref, &path)
+        .await;
+    match read.map(|text| text.map(|t| manifest::parse_toml(&t))) {
+        Ok(None) => Some(FileRecord::default()),
+        Ok(Some(Ok(toml))) => Some(FileRecord::of(&toml)),
+        Ok(Some(Err(e))) => {
+            tracing::warn!(app = %new.slug, error = %e, "the tag's ferrum.toml could not be read");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(app = %new.slug, error = %e, "reading the tag's ferrum.toml");
+            None
+        }
+    }
+}
+
 async fn create(
     Extract(app): Extract<AppState>,
     _: Caller,
-    Json(new): Json<NewApp>,
+    Json(mut new): Json<NewApp>,
 ) -> ApiResult<(StatusCode, Json<apps::App>)> {
     apps::validate(&new).map_err(|e| app_error(e.into()))?;
     if toolchain::find(&app.db, new.toolchain, &new.runtime_version)
@@ -173,9 +217,16 @@ async fn create(
             new.toolchain, new.runtime_version
         )));
     }
+    if new.follow_repo_file {
+        new.file_record = record_at_tag(&app, &new).await;
+    }
 
-    let preexisting = packages::install(app.platform.as_ref(), &new.packages)
-        .map_err(|e| ApiError::bad_request(format!("Installing packages failed: {e}")))?;
+    let preexisting = packages::install(app.platform.as_ref(), &app.gate, &new.packages)
+        .await
+        .map_err(|e| match e.downcast_ref::<ReleaseError>() {
+            Some(_) => ApiError::conflict(e.to_string()),
+            None => ApiError::bad_request(format!("Installing packages failed: {e}")),
+        })?;
 
     let slug = new.slug.clone();
     let created = apps::create(&app.db, new).await.map_err(app_error)?;
@@ -307,9 +358,10 @@ async fn change_domain(
 
 async fn remove_domain(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path((slug, domain)): Path<(String, String)>,
 ) -> ApiResult<Json<App>> {
+    caller.person()?;
     let found = find(&app, &slug).await?;
     let list = domains::remove(&found.domains, &domain).map_err(|e| app_error(e.into()))?;
     Ok(Json(apply_domains(&app, &slug, list).await?))
@@ -426,9 +478,10 @@ async fn set_labels(
 
 async fn unlink_database(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path((slug, name)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let found = find(&app, &slug).await?;
     let done = postgres::unlink(&app.db, &found.id, &name)
         .await
@@ -455,8 +508,11 @@ async fn request_redis(
         serde_json::from_str(&body).map_err(|e| ApiError::bad_request(e.to_string()))?
     };
     let maxmemory_mb = request.maxmemory_mb.unwrap_or(redis::DEFAULT_MAXMEMORY_MB);
-    redis::ensure_installed(app.platform.as_ref(), &app.codename)
-        .map_err(|e| ApiError::bad_request(format!("Installing Redis failed: {e}")))?;
+    {
+        let (_apt, release) = app.gate.apt().await?;
+        redis::ensure_installed(app.platform.as_ref(), release)
+            .map_err(|e| ApiError::bad_request(format!("Installing Redis failed: {e}")))?;
+    }
     let instance = redis::request(&app.db, app.platform.as_ref(), &found, maxmemory_mb)
         .await
         .map_err(|e| match e.downcast_ref::<RedisError>() {
@@ -470,9 +526,10 @@ async fn request_redis(
 
 async fn release_redis(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(slug): Path<String>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
     let found = find(&app, &slug).await?;
     if !redis::release(&app.db, app.platform.as_ref(), &found).await? {
         return Err(ApiError::not_found(format!(
@@ -485,10 +542,20 @@ async fn release_redis(
 
 async fn update(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(slug): Path<String>,
     Json(changes): Json<AppChanges>,
 ) -> ApiResult<Json<apps::App>> {
+    if let Some(list) = &changes.domains {
+        let found = find(&app, &slug).await?;
+        if found
+            .domains
+            .iter()
+            .any(|d| !list.iter().any(|n| n.domain == d.domain))
+        {
+            caller.person()?;
+        }
+    }
     Ok(Json(apply(&app, &slug, changes).await?))
 }
 
@@ -496,6 +563,7 @@ async fn update(
 /// package dropped from the list is uninstalled unless another app lists it or the host had it.
 pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> ApiResult<App> {
     let current = find(app, slug).await?;
+    apps::refuse_locked(&current, &changes).map_err(|e| app_error(e.into()))?;
     let kind = changes.toolchain.unwrap_or(current.toolchain);
     let version = changes
         .runtime_version
@@ -511,21 +579,27 @@ pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> Ap
     let mut preexisting = Vec::new();
     let mut dropped = None;
     if let Some(packages) = &changes.packages {
-        let wanted: Vec<String> = packages
-            .iter()
-            .filter(|p| detect::valid_package(p))
-            .cloned()
-            .collect();
-        preexisting = packages::install(app.platform.as_ref(), &wanted)
-            .map_err(|e| ApiError::bad_request(format!("Installing packages failed: {e}")))?;
+        if let Some(bad) = packages.iter().find(|p| !detect::valid_package(p)) {
+            return Err(ApiError::bad_request(packages::unknown(bad)));
+        }
+        preexisting = packages::install(app.platform.as_ref(), &app.gate, packages)
+            .await
+            .map_err(|e| match e.downcast_ref::<ReleaseError>() {
+                Some(_) => ApiError::conflict(e.to_string()),
+                None => ApiError::bad_request(format!("Installing packages failed: {e}")),
+            })?;
         let gone: Vec<String> = current
             .packages
             .iter()
-            .filter(|p| !wanted.contains(p))
+            .filter(|p| !packages.contains(p))
             .cloned()
             .collect();
         if !gone.is_empty() {
-            dropped = Some(packages::removal(&app.db, &current, &gone).await?);
+            let removal = packages::removal(&app.db, &current, &gone).await?;
+            if !removal.removable.is_empty() {
+                app.gate.known()?;
+            }
+            dropped = Some(removal);
         }
     }
     let updated = apps::update(&app.db, slug, changes)
@@ -539,9 +613,12 @@ pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> Ap
         .collect();
     packages::record(&app.db, &added, &preexisting).await?;
     if let Some(removal) = &dropped {
-        packages::uninstall(&app.db, app.platform.as_ref(), removal)
+        packages::uninstall(&app.db, app.platform.as_ref(), &app.gate, removal)
             .await
-            .map_err(|e| ApiError::bad_request(format!("Uninstalling packages failed: {e:#}")))?;
+            .map_err(|e| match e.downcast_ref::<ReleaseError>() {
+                Some(_) => ApiError::conflict(e.to_string()),
+                None => ApiError::bad_request(format!("Uninstalling packages failed: {e:#}")),
+            })?;
         tracing::info!(app = slug, ?removal, "packages dropped from the app");
     }
     provision::reprovision(&app.db, app.platform.as_ref(), &updated)
@@ -553,10 +630,12 @@ pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> Ap
 
 async fn remove(
     Extract(app): Extract<AppState>,
-    _: Caller,
+    caller: Caller,
     Path(slug): Path<String>,
-    Json(body): Json<Deletion>,
+    body: Result<Json<Deletion>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
+    caller.person()?;
+    let Json(body) = body?;
     let found = find(&app, &slug).await?;
     if body.name.trim() != found.name {
         return Err(ApiError::bad_request(
@@ -564,18 +643,25 @@ async fn remove(
         ));
     }
     let removal = match body.uninstall {
-        true => Some(packages::removal(&app.db, &found, &found.packages).await?),
+        true => {
+            let removal = packages::removal(&app.db, &found, &found.packages).await?;
+            if !removal.removable.is_empty() {
+                app.gate.known()?;
+            }
+            Some(removal)
+        }
         false => None,
     };
     provision::deprovision(&app.db, app.platform.as_ref(), &found).await?;
     apps::delete(&app.db, &slug).await?;
     if let Some(removal) = &removal {
-        packages::uninstall(&app.db, app.platform.as_ref(), removal)
+        packages::uninstall(&app.db, app.platform.as_ref(), &app.gate, removal)
             .await
-            .map_err(|e| {
-                ApiError::bad_request(format!(
+            .map_err(|e| match e.downcast_ref::<ReleaseError>() {
+                Some(_) => ApiError::conflict(e.to_string()),
+                None => ApiError::bad_request(format!(
                     "The app is gone, but uninstalling its packages failed: {e:#}"
-                ))
+                )),
             })?;
     }
     Ok(StatusCode::NO_CONTENT)
@@ -617,7 +703,7 @@ pub(crate) async fn replace_env(
 
 fn app_error(e: anyhow::Error) -> ApiError {
     match e.downcast_ref::<AppError>() {
-        Some(AppError::SlugTaken(_)) => ApiError::conflict(e.to_string()),
+        Some(AppError::SlugTaken(_) | AppError::Locked { .. }) => ApiError::conflict(e.to_string()),
         Some(AppError::NotFound) | Some(AppError::DomainNotFound(_)) => {
             ApiError::not_found(e.to_string())
         }

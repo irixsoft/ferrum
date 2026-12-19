@@ -26,6 +26,96 @@ pub struct FerrumToml {
     pub database: Option<DatabaseSpec>,
     pub redis: Option<RedisSpec>,
     pub env: Option<EnvSpec>,
+    pub upload_limit: Option<UploadLimit>,
+}
+
+pub const DEFAULT_UPLOAD_LIMIT: &str = "64m";
+
+const BAD_UPLOAD_LIMIT: &str =
+    "upload_limit must be a size such as 600M or 2G, between 1M and 10G.";
+
+/// The largest request body an app accepts, from 1M to 10G.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadLimit {
+    amount: u64,
+    unit: SizeUnit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeUnit {
+    K,
+    M,
+    G,
+}
+
+impl SizeUnit {
+    fn kilobytes(self) -> u64 {
+        match self {
+            Self::K => 1,
+            Self::M => 1024,
+            Self::G => 1024 * 1024,
+        }
+    }
+}
+
+impl UploadLimit {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let bad = || BAD_UPLOAD_LIMIT.to_string();
+        let (digits, unit) = match text.char_indices().last() {
+            Some((at, unit)) => (&text[..at], unit),
+            None => return Err(bad()),
+        };
+        let unit = match unit.to_ascii_lowercase() {
+            'k' => SizeUnit::K,
+            'm' => SizeUnit::M,
+            'g' => SizeUnit::G,
+            _ => return Err(bad()),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let amount: u64 = digits.parse().map_err(|_| bad())?;
+        let kilobytes = amount.checked_mul(unit.kilobytes()).ok_or_else(bad)?;
+        if !(SizeUnit::M.kilobytes()..=10 * SizeUnit::G.kilobytes()).contains(&kilobytes) {
+            return Err(bad());
+        }
+        Ok(Self { amount, unit })
+    }
+
+    pub fn nginx(&self) -> String {
+        let unit = match self.unit {
+            SizeUnit::K => 'k',
+            SizeUnit::M => 'm',
+            SizeUnit::G => 'g',
+        };
+        format!("{}{unit}", self.amount)
+    }
+
+    pub fn display(&self) -> String {
+        let unit = match self.unit {
+            SizeUnit::K => "KB",
+            SizeUnit::M => "MB",
+            SizeUnit::G => "GB",
+        };
+        format!("{} {unit}", self.amount)
+    }
+}
+
+impl Serialize for UploadLimit {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.nginx())
+    }
+}
+
+impl<'de> Deserialize<'de> for UploadLimit {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = toml::Value::deserialize(d)?;
+        value
+            .as_str()
+            .ok_or_else(|| BAD_UPLOAD_LIMIT.to_string())
+            .and_then(Self::parse)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -92,11 +182,111 @@ pub struct Manifest {
     pub database: Option<DatabaseSpec>,
     pub redis: Option<RedisSpec>,
     pub env: Option<Vec<EnvRequirement>>,
+    #[serde(skip)]
+    pub upload_limit: Option<UploadLimit>,
+    #[serde(skip)]
+    pub record: FileRecord,
 }
 
 impl Manifest {
     pub fn states_processes(&self) -> bool {
         !self.processes.is_empty()
+    }
+}
+
+/// The keys the ferrum.toml Ferrum read last stated, with their values as read; `{}` when it
+/// stated none of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migrate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub processes: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paths: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub packages: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub required_variables: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_limit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKey {
+    Runtime,
+    Version,
+    Install,
+    Build,
+    Migrate,
+    Start,
+    Processes,
+    Paths,
+    Packages,
+    RequiredVariables,
+    UploadLimit,
+}
+
+impl FileKey {
+    pub const ALL: [FileKey; 11] = [
+        Self::Runtime,
+        Self::Version,
+        Self::Install,
+        Self::Build,
+        Self::Migrate,
+        Self::Start,
+        Self::Processes,
+        Self::Paths,
+        Self::Packages,
+        Self::RequiredVariables,
+        Self::UploadLimit,
+    ];
+}
+
+impl FileRecord {
+    /// Read from the file as written: a top-level `start` is noted as itself, not as the `web`
+    /// process it becomes.
+    pub fn of(t: &FerrumToml) -> Self {
+        Self {
+            runtime: t.runtime,
+            version: t.version.clone(),
+            install: t.install.clone(),
+            build: t.build.clone(),
+            migrate: t.migrate.clone(),
+            start: t.start.clone(),
+            processes: !t.processes.is_empty(),
+            paths: t.processes.values().any(|p| p.path.is_some()),
+            packages: t.packages.is_some(),
+            required_variables: t.env.is_some(),
+            upload_limit: t.upload_limit.map(|l| l.nginx()),
+        }
+    }
+
+    pub fn states(&self, key: FileKey) -> bool {
+        match key {
+            FileKey::Runtime => self.runtime.is_some(),
+            FileKey::Version => self.version.is_some(),
+            FileKey::Install => self.install.is_some(),
+            FileKey::Build => self.build.is_some(),
+            FileKey::Migrate => self.migrate.is_some(),
+            FileKey::Start => self.start.is_some(),
+            FileKey::Processes => self.processes,
+            FileKey::Paths => self.paths,
+            FileKey::Packages => self.packages,
+            FileKey::RequiredVariables => self.required_variables,
+            FileKey::UploadLimit => self.upload_limit.is_some(),
+        }
     }
 }
 
@@ -154,6 +344,8 @@ pub fn from_toml(t: &FerrumToml) -> Result<Manifest, String> {
         database: t.database.clone(),
         redis: t.redis.clone(),
         env,
+        upload_limit: t.upload_limit,
+        record: FileRecord::of(t),
     })
 }
 
@@ -516,6 +708,94 @@ optional = true
             m.routes[0].process, "admin",
             "the first port process takes /"
         );
+    }
+
+    #[test]
+    fn the_record_notes_only_the_keys_the_file_stated() {
+        let record = |text: &str| from_toml(&parse_toml(text).unwrap()).unwrap().record;
+        let runtime_only = record("runtime = \"bun\"\n");
+        let stated: Vec<FileKey> = FileKey::ALL
+            .into_iter()
+            .filter(|k| runtime_only.states(*k))
+            .collect();
+        assert_eq!(stated, [FileKey::Runtime]);
+        assert_eq!(runtime_only.runtime, Some(RuntimeKind::Bun));
+        assert_eq!(
+            serde_json::to_value(&runtime_only).unwrap(),
+            serde_json::json!({ "runtime": "bun" })
+        );
+        assert_eq!(
+            serde_json::to_value(record("health_path = \"/up\"\n")).unwrap(),
+            serde_json::json!({}),
+            "a file stating none of the keys records nothing"
+        );
+
+        let table = record("[processes.web]\nstart = \"bun run start\"\n");
+        assert!(table.states(FileKey::Processes));
+        assert!(!table.states(FileKey::Paths));
+        assert!(!table.states(FileKey::Start));
+    }
+
+    #[test]
+    fn a_top_level_start_is_recorded_as_start_and_not_as_processes() {
+        let r = from_toml(&parse_toml("start = \"bun run src/main.ts\"\n").unwrap())
+            .unwrap()
+            .record;
+        assert_eq!(r.start.as_deref(), Some("bun run src/main.ts"));
+        assert!(!r.states(FileKey::Processes));
+        assert!(!r.states(FileKey::Paths));
+    }
+
+    fn upload_limit(value: &str) -> Result<Manifest, String> {
+        parse_toml(&format!("upload_limit = {value}\n")).and_then(|t| from_toml(&t))
+    }
+
+    #[test]
+    fn an_upload_limit_from_1m_to_10g_in_either_case_is_accepted_and_kept_lower_case() {
+        for (written, nginx) in [
+            ("1M", "1m"),
+            ("1024k", "1024k"),
+            ("600M", "600m"),
+            ("600m", "600m"),
+            ("10G", "10g"),
+            ("10240M", "10240m"),
+        ] {
+            let m = upload_limit(&format!("\"{written}\"")).unwrap();
+            assert_eq!(m.upload_limit.unwrap().nginx(), nginx, "{written}");
+            assert_eq!(m.record.upload_limit.as_deref(), Some(nginx), "{written}");
+        }
+        let silent = from_toml(&parse_toml("").unwrap()).unwrap();
+        assert!(silent.upload_limit.is_none());
+        assert!(!silent.record.states(FileKey::UploadLimit));
+    }
+
+    #[test]
+    fn an_upload_limit_outside_the_range_or_not_a_whole_size_is_refused() {
+        for bad in [
+            "\"1023K\"",
+            "\"10241M\"",
+            "\"11G\"",
+            "\"0\"",
+            "\"0M\"",
+            "\"600\"",
+            "\"600MB\"",
+            "\"1.5G\"",
+            "\"-1M\"",
+            "600",
+        ] {
+            assert_eq!(
+                upload_limit(bad).unwrap_err(),
+                "upload_limit must be a size such as 600M or 2G, between 1M and 10G.",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_upload_limit_is_shown_with_its_unit_spelled_out() {
+        for (stored, shown) in [("600m", "600 MB"), ("2g", "2 GB"), ("2048k", "2048 KB")] {
+            assert_eq!(UploadLimit::parse(stored).unwrap().display(), shown);
+        }
     }
 
     #[test]

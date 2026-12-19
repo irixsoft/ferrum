@@ -2,7 +2,7 @@ use crate::secrets::{self, Key};
 use anyhow::Context;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,6 +25,15 @@ impl State {
         std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o755))?;
 
         let db_path = data_dir.join("ferrum.db");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&db_path)
+            .with_context(|| format!("creating {}", db_path.display()))?;
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))?;
+
         let opts = SqliteConnectOptions::new()
             .filename(&db_path)
             .create_if_missing(true)
@@ -35,12 +44,13 @@ impl State {
             .max_connections(8)
             .connect_with(opts)
             .await?;
-        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))?;
+        tighten_sqlite_files(data_dir)?;
 
         MIGRATOR
             .run(&pool)
             .await
             .context("running schema migrations")?;
+        tighten_sqlite_files(data_dir)?;
         let key = match Key::open(data_dir)? {
             Some(key) => key,
             None if secrets::any_encrypted(&pool).await? => anyhow::bail!(secrets::MISSING_KEY),
@@ -80,4 +90,23 @@ impl State {
         .await?;
         Ok(())
     }
+
+    pub async fn delete_setting(&self, key: &str) -> anyhow::Result<()> {
+        sqlx::query!("DELETE FROM settings WHERE key = ?", key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+fn tighten_sqlite_files(data_dir: &Path) -> std::io::Result<()> {
+    for name in ["ferrum.db", "ferrum.db-wal", "ferrum.db-shm"] {
+        let path = data_dir.join(name);
+        match std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
