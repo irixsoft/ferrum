@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod nginx;
 pub mod postgres;
 pub mod push;
+pub mod reach;
 pub mod redis;
 pub mod release;
 pub mod runtime;

@@ -326,7 +326,7 @@ function Overview({ app, deploying }: { app: AppDetail; deploying: boolean }) {
         <Card>
           <CardHeader
             title="Domains"
-            hint="Certificates are issued once DNS points here"
+            hint="Certificates are issued once each name reaches this server"
             action={
               app.certificates.some((c) => c.status.kind !== "issued") ? (
                 <Button size="sm" variant="ghost" disabled={retry.isPending} onClick={() => retry.mutate(undefined)}>

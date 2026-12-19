@@ -424,7 +424,11 @@ fn valid_challenge_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn write_challenge(webroot: &Path, token: &str, authorization: &str) -> Result<PathBuf, AcmeError> {
+pub(crate) fn write_challenge(
+    webroot: &Path,
+    token: &str,
+    authorization: &str,
+) -> Result<PathBuf, AcmeError> {
     if !valid_challenge_token(token) {
         return Err(AcmeError::State("invalid ACME challenge token".into()));
     }

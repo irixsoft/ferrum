@@ -3,13 +3,14 @@ pub mod prompt;
 use anyhow::{Context, bail};
 use ferrum_core::acme::{self, Directory, Issuer};
 use ferrum_core::dns::{self, Verdict};
+use ferrum_core::reach::Reach;
 use ferrum_core::setup::{self, Stage};
 use ferrum_core::state::State;
-use ferrum_core::{FERRUM_UNIT, enrollment, nginx, security, swap, users};
+use ferrum_core::{ACME_WEBROOT, FERRUM_UNIT, enrollment, nginx, security, swap, users};
 use ferrum_platform::{KnownRelease, Platform, ServiceAction, Ubuntu};
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -263,6 +264,19 @@ async fn wait_for_dns(host: &str, expected: IpAddr, timeout: Duration) -> anyhow
             Ok(Verdict::Match) => {
                 println!("  {host} now points at {expected}.");
                 return Ok(());
+            }
+            Ok(verdict @ Verdict::Mismatch { .. }) => {
+                let message = match Reach::Public.check(host, Path::new(ACME_WEBROOT)).await {
+                    Ok(()) => {
+                        println!("  {host} reaches this server through a proxy.");
+                        return Ok(());
+                    }
+                    Err(miss) => miss.describe(dns::describe(&verdict, host), host, false),
+                };
+                if message != last {
+                    println!("  {message}");
+                    last = message;
+                }
             }
             Ok(verdict) => {
                 let message = dns::describe(&verdict, host);

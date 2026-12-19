@@ -3,15 +3,16 @@ use crate::apps::{self, App, provision};
 use crate::dns::{self, Lookup, Verdict};
 use crate::dns_providers;
 use crate::events::{self, Kind};
+use crate::reach::Reach;
 use crate::state::State;
-use crate::{CERTS_DIR, setup};
+use crate::{ACME_WEBROOT, CERTS_DIR, setup};
 use anyhow::Context;
 use ferrum_platform::ubuntu::NGINX_UNIT;
 use ferrum_platform::{Platform, ServiceAction};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
@@ -29,19 +30,34 @@ pub struct Issuance {
     pub directory: Directory,
     pub resolver: Lookup,
     pub http: reqwest::Client,
+    reach: Reach,
+    webroot: PathBuf,
     public_ip: Arc<Mutex<Option<IpAddr>>>,
     ari_checked: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl Issuance {
+    /// Pinned DNS answers never check over HTTP, so no test reaches the network.
     pub fn new(directory: Directory, resolver: Lookup, public_ip: Option<IpAddr>) -> Self {
+        let reach = match resolver {
+            Lookup::Public => Reach::Public,
+            Lookup::Fixed(_) => Reach::Off,
+        };
         Self {
             directory,
             resolver,
             http: crate::http::client(),
+            reach,
+            webroot: PathBuf::from(ACME_WEBROOT),
             public_ip: Arc::new(Mutex::new(public_ip)),
             ari_checked: Arc::default(),
         }
+    }
+
+    pub fn with_reach(mut self, reach: Reach, webroot: PathBuf) -> Self {
+        self.reach = reach;
+        self.webroot = webroot;
+        self
     }
 
     /// Whether a DNS-01 record must reach the public authoritatives before the CA looks.
@@ -318,6 +334,30 @@ pub async fn retry_now(state: &State, app: &App) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A name pointing elsewhere still reaches here when its challenge path does, as behind a proxy.
+async fn reached(
+    issuance: &Issuance,
+    platform: &dyn Platform,
+    verdict: &Verdict,
+    domain: &str,
+) -> Result<(), String> {
+    match verdict {
+        Verdict::Match => Ok(()),
+        Verdict::NoRecord => Err(dns::describe(verdict, domain)),
+        Verdict::Mismatch { .. } => match issuance.reach.check(domain, &issuance.webroot).await {
+            Ok(()) => {
+                tracing::info!(domain, "reaches this server through a proxy");
+                Ok(())
+            }
+            Err(miss) => Err(miss.describe(
+                dns::describe(verdict, domain),
+                domain,
+                has_certificate(platform, domain),
+            )),
+        },
+    }
+}
+
 /// DNS is checked here, locally, so an unpropagated record never counts against Let's Encrypt.
 async fn try_issue(
     state: &State,
@@ -348,15 +388,8 @@ async fn try_issue(
             return Ok(false);
         }
     };
-    if verdict != Verdict::Match {
-        record(
-            state,
-            domain,
-            attempts,
-            &dns::describe(&verdict, domain),
-            DNS_RETRY_SECS,
-        )
-        .await?;
+    if let Err(why) = reached(issuance, platform, &verdict, domain).await {
+        record(state, domain, attempts, &why, DNS_RETRY_SECS).await?;
         return Ok(false);
     }
     let email = setup::email(state)
@@ -369,9 +402,9 @@ async fn try_issue(
     finish(state, domain, attempts, issued, renewing).await
 }
 
-/// `name` is `*.<base>`, proven over DNS-01 through the provider, so no A record is needed.
-/// The caller brings the site in line afterwards.
-pub async fn issue_wildcard(
+/// Proven over DNS-01 through the provider, so neither an A record nor a proxy matters; the
+/// caller brings the site in line afterwards.
+pub async fn issue_over_dns(
     state: &State,
     platform: &dyn Platform,
     issuance: &Issuance,
@@ -415,11 +448,11 @@ async fn issue_one(
     domain: &str,
     renewing: bool,
 ) -> anyhow::Result<bool> {
-    if !apps::domains::is_wildcard(domain) {
-        return try_issue(state, platform, issuance, domain, renewing).await;
-    }
     match provider_of(state, domain).await? {
-        Some(id) => issue_wildcard(state, platform, issuance, domain, &id, renewing).await,
+        Some(id) => issue_over_dns(state, platform, issuance, domain, &id, renewing).await,
+        None if !apps::domains::is_wildcard(domain) => {
+            try_issue(state, platform, issuance, domain, renewing).await
+        }
         None => {
             if !has_certificate(platform, domain) {
                 let attempts = attempt(state, domain)
@@ -622,6 +655,62 @@ pub(crate) mod tests {
                 .iter()
                 .any(|c| c.starts_with("write_file /etc/nginx"))
         );
+    }
+
+    /// Answers each request with the file of that name in `webroot`, as nginx serves the ACME root.
+    async fn serve_webroot(webroot: std::path::PathBuf) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let name = request
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|p| p.rsplit('/').next())
+                    .unwrap_or_default()
+                    .to_string();
+                let response = match std::fs::read_to_string(webroot.join(name)) {
+                    Ok(body) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                    Err(_) => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .into()
+                    }
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_name_behind_a_proxy_goes_to_the_ca_once_its_challenge_path_reaches_this_server() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        let app = app_with_domain(&state).await;
+        let webroot = tempfile::tempdir().unwrap();
+        let origin = serve_webroot(webroot.path().to_path_buf()).await;
+        let issuance = Issuance::new(
+            unreachable_directory(),
+            Lookup::Fixed(vec![(
+                "ledger.example.com".into(),
+                vec![ip("188.114.96.6")],
+            )]),
+            Some(ip(HERE)),
+        )
+        .with_reach(Reach::At(origin), webroot.path().to_path_buf());
+        assert!(!issue_for(&state, &p, &issuance, &app).await.unwrap());
+        match status(&state, &p, "ledger.example.com").await.unwrap() {
+            CertStatus::Failed { detail, .. } => assert!(detail.starts_with("acme:"), "{detail}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read_dir(webroot.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

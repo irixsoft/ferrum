@@ -28,7 +28,7 @@ export function DnsProvidersCard() {
     <Card>
       <CardHeader
         title="DNS providers"
-        hint="Wildcard certificates are proven by a TXT record at your DNS host"
+        hint="Wildcards, and names behind a proxy, are proven by a TXT record at your DNS host"
         action={
           <Button size="sm" onClick={() => setAdding(true)}>
             Add provider
@@ -39,7 +39,7 @@ export function DnsProvidersCard() {
         {providers === undefined ? null : providers.length === 0 ? (
           <p className="text-[13.5px] text-ink-2 leading-relaxed max-w-prose">
             Add a Cloudflare token or a Route 53 key here, then choose it on a wildcard domain such
-            as *.example.com.
+            as *.example.com, or on any name whose proxy keeps plain HTTP from reaching this server.
           </p>
         ) : (
           <dl>

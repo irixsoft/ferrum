@@ -104,7 +104,9 @@ refused before anything is switched, and rolling back is one click.
 
 **Domains.** Each name serves a process or redirects to another name; several names can share a
 process, and a wildcard covers every subdomain. One Let's Encrypt certificate per name,
-renewed when the CA says to; wildcards through a Cloudflare or Route 53 token.
+renewed when the CA says to; wildcards through a Cloudflare or Route 53 token, which any
+other name can use too. Names behind Cloudflare's proxy get certificates as well, Flexible
+mode keeps working, and apps see the visitor's real address.
 
 **Databases.** PostgreSQL installed on first use. Every database has an owner and can have
 restricted roles for code that must not bypass row-level security. Create blank or from a

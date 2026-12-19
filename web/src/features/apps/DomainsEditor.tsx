@@ -93,14 +93,21 @@ export function DomainsEditor({
                     </option>
                   ))}
                 </select>
-                {isWildcard(row.domain) ? (
+                {isWildcard(row.domain) || providers.length ? (
                   <select
-                    aria-label="DNS provider"
+                    aria-label="Certificate proven through"
+                    title="A DNS provider proves the name whatever proxy sits in front of it"
                     value={row.dns_provider_id ?? ""}
                     onChange={(e) => update(i, { ...row, dns_provider_id: e.target.value || null })}
                     className={`${INPUT} w-44 max-w-full`}
                   >
-                    <option value="">{providers.length ? "DNS provider…" : "No DNS provider yet"}</option>
+                    <option value="">
+                      {!isWildcard(row.domain)
+                        ? "Over HTTP"
+                        : providers.length
+                          ? "DNS provider…"
+                          : "No DNS provider yet"}
+                    </option>
                     {providers.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
