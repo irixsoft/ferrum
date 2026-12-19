@@ -39,6 +39,7 @@ impl Deployer {
             }
             let _ = opened.send(true);
             while let Some(id) = rx.recv().await {
+                worker.gate.settled().await;
                 let waiting = by_id(&worker.state, &id)
                     .await
                     .ok()
@@ -199,6 +200,7 @@ mod tests {
             Api::at("http://127.0.0.1:1").with_fixed_token("ghs_fixed"),
             crate::http::client(),
             Store::at("/var/lib/ferrum/runtimes"),
+            crate::release::noble_gate(),
         );
         ctx.health_interval = Duration::from_millis(20);
         ctx.settle = Duration::from_millis(30);

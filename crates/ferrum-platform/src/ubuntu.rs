@@ -1,8 +1,8 @@
 use crate::exec::{Exit, Spawn, Stream};
 use crate::{
-    Ban, CgroupStats, Direction, DiskUsage, FirewallRule, IpVersion, JournalLine, KeyFingerprint,
-    MemInfo, Platform, PlatformError, ProcStat, RuleAction, RuleLog, RunSpec, ServiceAction, Sshd,
-    exec,
+    AptSource, Ban, CgroupStats, Direction, DiskUsage, FirewallRule, IpVersion, JournalLine,
+    KeyFingerprint, MemInfo, Platform, PlatformError, ProcStat, RuleAction, RuleLog, RunSpec,
+    ServiceAction, Sshd, exec,
 };
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -12,6 +12,12 @@ pub const NGINX_CONF_DIR: &str = "/etc/nginx/conf.d";
 pub const NGINX_UNIT: &str = "nginx";
 pub const KEYRING_DIR: &str = "/etc/apt/keyrings";
 pub const SOURCES_DIR: &str = "/etc/apt/sources.list.d";
+pub const FERRUM_APT_REPOS: [&str; 3] = ["nginx", "pgdg", "redis"];
+const FERRUM_APT_URIS: [&str; 3] = [
+    "https://nginx.org/packages/ubuntu",
+    "https://apt.postgresql.org/pub/repos/apt",
+    "https://packages.redis.io/deb",
+];
 pub const SYSCTL_FILE: &str = "/etc/sysctl.d/99-ferrum.conf";
 pub const FSTAB: &str = "/etc/fstab";
 pub const SYSTEMD_UNIT_DIR: &str = "/etc/systemd/system";
@@ -40,6 +46,7 @@ pub const APT_AUTO_UPGRADES: &str = "/etc/apt/apt.conf.d/20auto-upgrades";
 pub const RULES_V4: &str = "/etc/iptables/rules.v4";
 pub const RULES_V6: &str = "/etc/iptables/rules.v6";
 pub const NETFILTER_PERSISTENT_UNIT: &str = "netfilter-persistent";
+pub const UFW_CONF: &str = "/etc/ufw/ufw.conf";
 pub const UFW_BEFORE_RULES: &str = "/etc/ufw/before.rules";
 pub const UFW_BEFORE6_RULES: &str = "/etc/ufw/before6.rules";
 pub const NGINX_USER: &str = "nginx";
@@ -60,7 +67,7 @@ pub const FERRUM_BIN: &str = "/usr/local/bin/ferrum";
 const SELF_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const NOLOGIN: &str = "/usr/sbin/nologin";
 const CPUINFO: &str = "/proc/cpuinfo";
-const OS_RELEASE: &str = "/etc/os-release";
+pub const OS_RELEASE: &str = "/etc/os-release";
 const CGROUP_SYSTEM_SLICE: &str = "/sys/fs/cgroup/system.slice";
 const PROC_STAT: &str = "/proc/stat";
 const PROC_MEMINFO: &str = "/proc/meminfo";
@@ -87,6 +94,28 @@ pub fn keyring_path(name: &str) -> PathBuf {
     Path::new(KEYRING_DIR).join(format!("{name}.asc"))
 }
 
+pub fn apt_list_path(name: &str) -> PathBuf {
+    Path::new(SOURCES_DIR).join(format!("{name}.list"))
+}
+
+pub fn apt_sources_path(name: &str) -> PathBuf {
+    Path::new(SOURCES_DIR).join(format!("{name}.sources"))
+}
+
+pub fn find_keyring(platform: &dyn Platform, name: &str) -> PathBuf {
+    let preferred = keyring_path(name);
+    if platform.file_exists(&preferred) {
+        return preferred;
+    }
+    let prefix = format!("{name}.");
+    if let Ok(entries) = platform.list_dir(Path::new(KEYRING_DIR))
+        && let Some(found) = entries.into_iter().find(|e| e.starts_with(&prefix))
+    {
+        return Path::new(KEYRING_DIR).join(found);
+    }
+    preferred
+}
+
 pub fn pg_conf_path(major: u32) -> PathBuf {
     Path::new(PG_CONF_DIR).join(format!("{major}/main/conf.d/ferrum.conf"))
 }
@@ -97,12 +126,238 @@ pub fn pg_cluster_unit(major: u32) -> String {
     format!("postgresql@{major}-main")
 }
 
+pub fn nginx_repo_line(codename: &str) -> String {
+    format!("https://nginx.org/packages/ubuntu {codename} nginx")
+}
+
 pub fn pgdg_repo_line(codename: &str) -> String {
     format!("https://apt.postgresql.org/pub/repos/apt {codename}-pgdg main")
 }
 
 pub fn redis_repo_line(codename: &str) -> String {
     format!("https://packages.redis.io/deb {codename} main")
+}
+
+struct ListLine<'a> {
+    uri: &'a str,
+    suite: Option<&'a str>,
+    signed_by: Option<&'a str>,
+}
+
+fn parse_list_line(line: &str) -> Option<ListLine<'_>> {
+    let code = line.split('#').next().unwrap_or("").trim();
+    let rest = code
+        .strip_prefix("deb-src")
+        .or_else(|| code.strip_prefix("deb"))?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut rest = rest.trim_start();
+    let mut signed_by = None;
+    if let Some(after_open) = rest.strip_prefix('[') {
+        let (opts, after_close) = after_open.split_once(']')?;
+        for opt in opts.split_whitespace() {
+            if let Some((k, v)) = opt.split_once('=')
+                && k.eq_ignore_ascii_case("signed-by")
+                && !v.is_empty()
+            {
+                signed_by = Some(v);
+            }
+        }
+        rest = after_close.trim_start();
+    }
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let uri = *tokens.first()?;
+    let suite = match tokens.len() {
+        0 | 1 => None,
+        2 if tokens[1].ends_with('/') => Some(tokens[1]),
+        2 => None,
+        _ => Some(tokens[1]),
+    };
+    Some(ListLine {
+        uri,
+        suite,
+        signed_by,
+    })
+}
+
+pub fn is_empty_codename_line(line: &str) -> bool {
+    let Some(parsed) = parse_list_line(line) else {
+        return false;
+    };
+    let uri = parsed.uri.trim_end_matches('/');
+    FERRUM_APT_URIS.contains(&uri)
+        && (parsed.suite.is_none() || parsed.suite.is_some_and(|s| s.starts_with('-')))
+}
+
+pub fn parse_apt_list(name: &str, path: PathBuf, text: &str) -> AptSource {
+    let active: Vec<ListLine<'_>> = text.lines().filter_map(parse_list_line).collect();
+    if !active.is_empty() {
+        let chosen = active
+            .iter()
+            .find(|l| l.suite.is_none() || l.suite.is_some_and(|s| s.starts_with('-')))
+            .unwrap_or(&active[0]);
+        return AptSource {
+            name: name.to_string(),
+            path,
+            enabled: true,
+            suite: chosen.suite.map(str::to_string),
+            signed_by: chosen.signed_by.map(str::to_string),
+        };
+    }
+    let commented = text.lines().find_map(|raw| {
+        let trimmed = raw.trim_start();
+        let uncommented = trimmed
+            .strip_prefix('#')?
+            .trim_start_matches('#')
+            .trim_start();
+        parse_list_line(uncommented)
+    });
+    AptSource {
+        name: name.to_string(),
+        path,
+        enabled: false,
+        suite: commented.as_ref().and_then(|l| l.suite.map(str::to_string)),
+        signed_by: commented
+            .as_ref()
+            .and_then(|l| l.signed_by.map(str::to_string)),
+    }
+}
+
+#[derive(Default)]
+struct SourcesStanza {
+    has_fields: bool,
+    enabled: bool,
+    suite: Option<String>,
+    signed_by: Option<String>,
+}
+
+fn deb822_disabled(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "no" | "false" | "0" | "off" | "disable" | "without"
+    )
+}
+
+fn first_or_broken_suite(value: &str) -> Option<String> {
+    let mut tokens = value.split_whitespace();
+    let first = tokens.next()?;
+    if first.starts_with('-') {
+        return Some(first.to_string());
+    }
+    if let Some(broken) = tokens.find(|t| t.starts_with('-')) {
+        return Some(broken.to_string());
+    }
+    Some(first.to_string())
+}
+
+pub fn parse_apt_sources_file(name: &str, path: PathBuf, text: &str) -> AptSource {
+    let mut stanzas: Vec<SourcesStanza> = Vec::new();
+    let mut current = SourcesStanza {
+        enabled: true,
+        ..SourcesStanza::default()
+    };
+    let mut last_key: Option<String> = None;
+
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            if current.has_fields {
+                stanzas.push(current);
+                current = SourcesStanza {
+                    enabled: true,
+                    ..SourcesStanza::default()
+                };
+            }
+            last_key = None;
+            continue;
+        }
+        if raw.starts_with('#') {
+            continue;
+        }
+        if raw.starts_with([' ', '\t']) {
+            let val = raw.trim();
+            if !val.is_empty() {
+                match last_key.as_deref() {
+                    Some("suites") if current.suite.is_none() => {
+                        current.suite = first_or_broken_suite(val);
+                    }
+                    Some("signed-by") if current.signed_by.is_none() => {
+                        current.signed_by = Some(val.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let Some((key, value)) = raw.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        current.has_fields = true;
+        match key.as_str() {
+            "enabled" => current.enabled = !deb822_disabled(value),
+            "suites" => {
+                if let Some(suite) = first_or_broken_suite(value) {
+                    current.suite = Some(suite);
+                }
+            }
+            "signed-by" if !value.is_empty() => {
+                current.signed_by = Some(value.to_string());
+            }
+            _ => {}
+        }
+        last_key = Some(key);
+    }
+    if current.has_fields {
+        stanzas.push(current);
+    }
+
+    if stanzas.is_empty() {
+        return AptSource {
+            name: name.to_string(),
+            path,
+            enabled: false,
+            suite: None,
+            signed_by: None,
+        };
+    }
+
+    let enabled = stanzas.iter().all(|s| s.enabled);
+    let suite = stanzas
+        .iter()
+        .find(|s| s.suite.is_none() || s.suite.as_deref().is_some_and(|v| v.starts_with('-')))
+        .map(|s| s.suite.clone())
+        .unwrap_or_else(|| stanzas[0].suite.clone());
+    let signed_by = if stanzas.iter().all(|s| s.signed_by.is_some()) {
+        stanzas[0].signed_by.clone()
+    } else {
+        None
+    };
+    AptSource {
+        name: name.to_string(),
+        path,
+        enabled,
+        suite,
+        signed_by,
+    }
+}
+
+pub fn read_apt_sources(platform: &dyn Platform) -> Result<Vec<AptSource>, PlatformError> {
+    let mut out = Vec::new();
+    for name in FERRUM_APT_REPOS {
+        for path in [apt_list_path(name), apt_sources_path(name)] {
+            if let Some(text) = platform.read_file(&path)? {
+                let parsed = if path.extension().and_then(|e| e.to_str()) == Some("sources") {
+                    parse_apt_sources_file(name, path, &text)
+                } else {
+                    parse_apt_list(name, path, &text)
+                };
+                out.push(parsed);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn installed_pg_majors(
@@ -856,6 +1111,27 @@ impl Platform for Ubuntu {
         exec::run_env(&argv, &APT_ENV).map(|_| ())
     }
 
+    fn upgrade_packages(&self, names: &[&str]) -> Result<(), PlatformError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut argv = vec![
+            "apt-get",
+            "install",
+            "-y",
+            "--only-upgrade",
+            "-o",
+            "DPkg::Lock::Timeout=120",
+            "-o",
+            "Dpkg::Options::=--force-confdef",
+            "-o",
+            "Dpkg::Options::=--force-confold",
+            "--no-install-recommends",
+        ];
+        argv.extend_from_slice(names);
+        exec::run_env(&argv, &APT_ENV).map(|_| ())
+    }
+
     fn installed_packages(&self, names: &[&str]) -> Result<Vec<String>, PlatformError> {
         let listing = exec::run(&["dpkg-query", "-W", "-f", "${Package} ${db:Status-Status}\n"])?;
         Ok(listing
@@ -880,15 +1156,50 @@ impl Platform for Ubuntu {
     }
 
     fn add_apt_repo(&self, name: &str, key_url: &str, repo: &str) -> Result<(), PlatformError> {
+        self.fetch_apt_key(name, key_url)?;
+        self.write_apt_source(name, repo)?;
+        self.apt_update()
+    }
+
+    fn apt_sources(&self) -> Result<Vec<AptSource>, PlatformError> {
+        read_apt_sources(self)
+    }
+
+    fn write_apt_source(&self, name: &str, line: &str) -> Result<(), PlatformError> {
+        let keyring = find_keyring(self, name);
+        let list = apt_list_path(name);
+        let contents = format!("deb [signed-by={}] {line}\n", keyring.display());
+        atomic_write(&list, &contents, 0o644)
+    }
+
+    fn fetch_apt_key(&self, name: &str, key_url: &str) -> Result<(), PlatformError> {
         let keyring = keyring_path(name);
         std::fs::create_dir_all(KEYRING_DIR)?;
-        exec::run(&["curl", "-fsSL", key_url, "-o", &keyring.to_string_lossy()])?;
-        std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o644))?;
+        let tmp = Path::new(KEYRING_DIR).join(format!(".{name}.asc.ferrum-tmp"));
+        ignore_missing(std::fs::remove_file(&tmp))?;
+        if let Err(e) = exec::run(&[
+            "curl",
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
+            key_url,
+            "-o",
+            &tmp.to_string_lossy(),
+        ]) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        std::fs::rename(&tmp, &keyring)?;
+        Ok(())
+    }
 
-        let list = Path::new(SOURCES_DIR).join(format!("{name}.list"));
-        let line = format!("deb [signed-by={}] {repo}\n", keyring.display());
-        atomic_write(&list, &line, 0o644)?;
-
+    fn apt_update(&self) -> Result<(), PlatformError> {
         exec::run_env(
             &["apt-get", "update", "-o", "DPkg::Lock::Timeout=120"],
             &APT_ENV,
@@ -2569,5 +2880,70 @@ Anywhere                   ALLOW IN    10.0.0.0/8/udp
         let text = upsert_conf_line("vm.overcommit_memory = 1\n", "vm.swappiness", "10");
         assert!(text.contains("vm.overcommit_memory = 1"));
         assert!(text.contains("vm.swappiness = 10"));
+    }
+
+    #[test]
+    fn apt_source_parsers_handle_list_deb822_broken_lines_and_keyrings() {
+        let list = parse_apt_list(
+            "nginx",
+            apt_list_path("nginx"),
+            "deb [signed-by=/etc/apt/keyrings/nginx.asc] https://nginx.org/packages/ubuntu noble nginx\n",
+        );
+        assert!(list.enabled);
+        assert_eq!(list.suite.as_deref(), Some("noble"));
+        assert_eq!(
+            list.signed_by.as_deref(),
+            Some("/etc/apt/keyrings/nginx.asc")
+        );
+
+        let commented = parse_apt_list(
+            "nginx",
+            apt_list_path("nginx"),
+            "# deb [signed-by=/etc/apt/keyrings/nginx.asc] https://nginx.org/packages/ubuntu noble nginx # disabled on upgrade\n",
+        );
+        assert!(!commented.enabled);
+        assert_eq!(commented.suite.as_deref(), Some("noble"));
+
+        let deb822 = parse_apt_sources_file(
+            "pgdg",
+            apt_sources_path("pgdg"),
+            "# disabled on upgrade to resolute\nTypes: deb\nURIs: https://apt.postgresql.org/pub/repos/apt\nSuites: noble-pgdg\nComponents: main\nEnabled: no\n",
+        );
+        assert!(!deb822.enabled);
+        assert_eq!(deb822.suite.as_deref(), Some("noble-pgdg"));
+        assert_eq!(deb822.signed_by, None);
+
+        let embedded = parse_apt_sources_file(
+            "redis",
+            apt_sources_path("redis"),
+            "Types: deb\nURIs: https://packages.redis.io/deb\nSuites: resolute\nComponents: main\nSigned-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n",
+        );
+        assert!(embedded.enabled);
+        assert_eq!(embedded.suite.as_deref(), Some("resolute"));
+        assert!(embedded.signed_by.is_some());
+
+        assert!(is_empty_codename_line(
+            "deb [signed-by=/etc/apt/keyrings/redis.asc] https://packages.redis.io/deb  main"
+        ));
+        assert!(is_empty_codename_line(
+            "deb [signed-by=/etc/apt/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt -pgdg main"
+        ));
+        assert!(!is_empty_codename_line(
+            "deb [signed-by=/etc/apt/keyrings/redis.asc] https://packages.redis.io/deb resolute main"
+        ));
+
+        let fake = crate::FakePlatform::new();
+        fake.write_file(Path::new("/etc/apt/keyrings/nginx.gpg"), "k", 0o644)
+            .unwrap();
+        assert_eq!(
+            find_keyring(&fake, "nginx"),
+            Path::new("/etc/apt/keyrings/nginx.gpg")
+        );
+        fake.write_file(Path::new("/etc/apt/keyrings/nginx.asc"), "k", 0o644)
+            .unwrap();
+        assert_eq!(
+            find_keyring(&fake, "nginx"),
+            Path::new("/etc/apt/keyrings/nginx.asc")
+        );
     }
 }

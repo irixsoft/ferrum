@@ -18,6 +18,7 @@ pub mod nginx;
 pub mod postgres;
 pub mod push;
 pub mod redis;
+pub mod release;
 pub mod runtime;
 mod secret;
 pub mod secrets;
@@ -30,6 +31,7 @@ pub mod swap;
 pub mod time;
 pub mod tokens;
 pub mod update;
+pub mod upgrade;
 pub mod users;
 
 /// Only root can create a file here, so nothing else can stand in for the daemon.

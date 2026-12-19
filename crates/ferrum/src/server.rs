@@ -6,6 +6,7 @@ use ferrum_core::certs::Issuance;
 use ferrum_core::deploy::{Ctx, Deployer};
 use ferrum_core::dns::Lookup;
 use ferrum_core::github::Api;
+use ferrum_core::release::{Gate, HostRelease};
 use ferrum_core::runtime::Mirrors;
 use ferrum_core::runtime::toolchain::Store;
 use ferrum_core::state::State;
@@ -29,7 +30,7 @@ pub struct Deps {
     pub platform: Arc<dyn Platform>,
     pub toolchains: Store,
     pub mirrors: Mirrors,
-    pub codename: String,
+    pub gate: Gate,
     pub directory: Directory,
     pub lookup: Lookup,
     pub public_ip: Option<IpAddr>,
@@ -40,24 +41,30 @@ pub struct Deps {
     pub binary: PathBuf,
 }
 
-impl Default for Deps {
-    fn default() -> Self {
+impl Deps {
+    pub fn for_host(platform: Arc<dyn Platform>, gate: Gate) -> Self {
         Self {
             update_key: update::verify::public_key(update::verify::PUBLIC_KEY_PEM)
                 .expect("the compiled-in public key parses"),
             binary: PathBuf::from(ferrum_platform::ubuntu::FERRUM_BIN),
             github: Api::default(),
-            platform: Arc::new(Ubuntu),
+            platform,
             toolchains: Store::default(),
             mirrors: Mirrors::default(),
-            codename: ferrum_platform::detect()
-                .map(|host| host.codename)
-                .unwrap_or_default(),
+            gate,
             directory: Directory::LetsEncrypt,
             lookup: Lookup::Public,
             public_ip: None,
             hostname: None,
         }
+    }
+}
+
+impl Default for Deps {
+    fn default() -> Self {
+        let platform: Arc<dyn Platform> = Arc::new(Ubuntu);
+        let gate = Gate::new(HostRelease::detect(platform.as_ref()));
+        Self::for_host(platform, gate)
     }
 }
 
@@ -107,7 +114,7 @@ pub struct AppState {
     pub platform: Arc<dyn Platform>,
     pub toolchains: Store,
     pub mirrors: Mirrors,
-    pub codename: String,
+    pub gate: Gate,
     pub postgres_install: Arc<Mutex<Install>>,
     pub restores: Arc<Mutex<HashMap<String, Install>>>,
     pub hardening: Arc<Mutex<HashMap<Job, Install>>>,
@@ -128,6 +135,7 @@ impl AppState {
                 deps.github.clone(),
                 http.clone(),
                 deps.toolchains.clone(),
+                deps.gate.clone(),
             )
         };
         let updater = Updater::new(
@@ -152,7 +160,7 @@ impl AppState {
             platform: deps.platform,
             toolchains: deps.toolchains,
             mirrors: deps.mirrors,
-            codename: deps.codename,
+            gate: deps.gate,
             postgres_install: Arc::default(),
             restores: Arc::default(),
             hardening: Arc::default(),
@@ -250,6 +258,17 @@ fn router(state: AppState) -> Router {
 }
 
 pub async fn serve(data_dir: &Path) -> anyhow::Result<()> {
+    let platform: Arc<dyn Platform> = Arc::new(Ubuntu);
+    let release = HostRelease::detect(platform.as_ref());
+    if release.known.is_none() {
+        tracing::warn!(
+            version = %release.version,
+            codename = %release.codename,
+            pretty_name = %release.pretty_name,
+            "running on an unsupported Ubuntu release; installs and apt actions are paused"
+        );
+    }
+    let gate = Gate::new(release);
     let mut state = State::open(data_dir).await?;
     ferrum_core::push::ensure_vapid(&state).await?;
     state.events_tx = Some(ferrum_core::push::spawn_fanout(
@@ -259,7 +278,7 @@ pub async fn serve(data_dir: &Path) -> anyhow::Result<()> {
     let deps = Deps {
         directory: ferrum_core::acme::directory(&state).await?,
         hostname: ferrum_core::setup::hostname(&state).await?,
-        ..Deps::default()
+        ..Deps::for_host(platform, gate)
     };
     state.port_taken = {
         let platform = deps.platform.clone();
@@ -310,13 +329,27 @@ pub async fn serve(data_dir: &Path) -> anyhow::Result<()> {
         Ok(n) => tracing::info!(apps = n, "app units moved to one per process"),
         Err(e) => tracing::warn!(error = %e, "moving app units to one per process"),
     }
-    if let Err(e) = ferrum_core::apps::fill_file_records(&state, deps.platform.as_ref()).await {
-        tracing::warn!(error = %e, "recording what each app's ferrum.toml states");
-    }
-    if let Err(e) = ferrum_core::security::bans::start(&state, deps.platform.as_ref()).await {
-        tracing::warn!(error = %e, "refreshing fail2ban at start");
-    }
+    let start_guard = deps.gate.acquire_repair().await;
     let app_state = AppState::new(state.clone(), deps);
+    {
+        let state = state.clone();
+        let platform = app_state.platform.clone();
+        let gate = app_state.gate.clone();
+        tokio::spawn(async move {
+            if let Err(e) =
+                ferrum_core::upgrade::start_with_guard(&state, platform.clone(), &gate, start_guard)
+                    .await
+            {
+                tracing::warn!(error = %e, "running the Ubuntu upgrade repair");
+            }
+            if let Err(e) = ferrum_core::apps::fill_file_records(&state, platform.as_ref()).await {
+                tracing::warn!(error = %e, "recording what each app's ferrum.toml states");
+            }
+            if let Err(e) = ferrum_core::security::bans::start(&state, platform.as_ref()).await {
+                tracing::warn!(error = %e, "refreshing fail2ban at start");
+            }
+        });
+    }
     ferrum_core::certs::spawn_sweeper(
         state.clone(),
         app_state.platform.clone(),

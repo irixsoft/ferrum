@@ -13,10 +13,11 @@ pub enum Kind {
     PortRemoved,
     RoleKept,
     ProcessesChanged,
+    UbuntuUpgrade,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::DeployRefused,
         Kind::DeployFailed,
         Kind::DeployLive,
@@ -26,6 +27,7 @@ impl Kind {
         Kind::PortRemoved,
         Kind::RoleKept,
         Kind::ProcessesChanged,
+        Kind::UbuntuUpgrade,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -39,6 +41,7 @@ impl Kind {
             Kind::PortRemoved => "port_removed",
             Kind::RoleKept => "role_kept",
             Kind::ProcessesChanged => "processes_changed",
+            Kind::UbuntuUpgrade => "ubuntu_upgrade",
         }
     }
 
@@ -46,13 +49,14 @@ impl Kind {
         Kind::ALL.into_iter().find(|k| k.as_str() == s)
     }
 
-    /// The four switches under Settings > Notifications; `None` never pushes.
+    /// Switches under Settings > Notifications; `None` never pushes.
     pub fn pref(self) -> Option<&'static str> {
         match self {
             Kind::DeployRefused | Kind::DeployFailed => Some("deploy_failed"),
             Kind::DeployLive => Some("deploy_live"),
             Kind::BrokeOnItsOwn => Some("broke"),
             Kind::UpdateAvailable => Some("update"),
+            Kind::UbuntuUpgrade => Some("ubuntu_upgrade"),
             _ => None,
         }
     }
@@ -72,11 +76,18 @@ impl Kind {
             Kind::PortRemoved => "Route removed",
             Kind::RoleKept => "Role kept",
             Kind::ProcessesChanged => "Processes changed",
+            Kind::UbuntuUpgrade => "Ubuntu upgrade",
         }
     }
 }
 
-pub const PREFS: [&str; 4] = ["deploy_failed", "deploy_live", "broke", "update"];
+pub const PREFS: [&str; 5] = [
+    "deploy_failed",
+    "deploy_live",
+    "broke",
+    "update",
+    "ubuntu_upgrade",
+];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Event {
@@ -286,6 +297,7 @@ mod tests {
         assert!(Kind::DeployLive.pushes());
         assert!(Kind::BrokeOnItsOwn.pushes());
         assert!(Kind::UpdateAvailable.pushes());
+        assert!(Kind::UbuntuUpgrade.pushes());
         assert!(!Kind::PackageDropped.pushes());
         assert!(!Kind::PortRemoved.pushes());
         assert!(!Kind::RoleKept.pushes());

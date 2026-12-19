@@ -1,7 +1,8 @@
 use crate::exec::{Exit, Stream};
 use crate::{
-    Ban, CgroupStats, Direction, DiskUsage, FirewallRule, IpVersion, JournalLine, KeyFingerprint,
-    MemInfo, Platform, PlatformError, ProcStat, RuleAction, RunSpec, ServiceAction, Sshd,
+    AptSource, Ban, CgroupStats, Direction, DiskUsage, FirewallRule, IpVersion, JournalLine,
+    KeyFingerprint, MemInfo, Platform, PlatformError, ProcStat, RuleAction, RunSpec, ServiceAction,
+    Sshd,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -390,6 +391,13 @@ impl Platform for FakePlatform {
         Ok(())
     }
 
+    fn upgrade_packages(&self, names: &[&str]) -> Result<(), PlatformError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        self.record(format!("upgrade_packages {}", names.join(" ")))
+    }
+
     fn installed_packages(&self, names: &[&str]) -> Result<Vec<String>, PlatformError> {
         let inner = self.inner.lock().unwrap();
         Ok(names
@@ -410,6 +418,38 @@ impl Platform for FakePlatform {
 
     fn add_apt_repo(&self, name: &str, key_url: &str, repo: &str) -> Result<(), PlatformError> {
         self.record(format!("add_apt_repo {name} {key_url} {repo}"))
+    }
+
+    fn apt_sources(&self) -> Result<Vec<AptSource>, PlatformError> {
+        crate::ubuntu::read_apt_sources(self)
+    }
+
+    fn write_apt_source(&self, name: &str, line: &str) -> Result<(), PlatformError> {
+        self.record(format!("write_apt_source {name} {line}"))?;
+        let keyring = crate::ubuntu::find_keyring(self, name);
+        let list = crate::ubuntu::apt_list_path(name)
+            .to_string_lossy()
+            .to_string();
+        let contents = format!("deb [signed-by={}] {line}\n", keyring.display());
+        self.inner.lock().unwrap().files.insert(list, contents);
+        Ok(())
+    }
+
+    fn fetch_apt_key(&self, name: &str, key_url: &str) -> Result<(), PlatformError> {
+        self.record(format!("fetch_apt_key {name} {key_url}"))?;
+        let keyring = crate::ubuntu::keyring_path(name)
+            .to_string_lossy()
+            .to_string();
+        self.inner
+            .lock()
+            .unwrap()
+            .files
+            .insert(keyring, format!("key from {key_url}\n"));
+        Ok(())
+    }
+
+    fn apt_update(&self) -> Result<(), PlatformError> {
+        self.record("apt_update".into())
     }
 
     fn service(&self, action: ServiceAction, unit: &str) -> Result<(), PlatformError> {

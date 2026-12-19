@@ -6,7 +6,7 @@ use ferrum_core::dns::{self, Verdict};
 use ferrum_core::setup::{self, Stage};
 use ferrum_core::state::State;
 use ferrum_core::{FERRUM_UNIT, enrollment, nginx, security, swap, users};
-use ferrum_platform::{Platform, ServiceAction, Ubuntu};
+use ferrum_platform::{KnownRelease, Platform, ServiceAction, Ubuntu};
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -28,6 +28,8 @@ pub struct SetupOpts {
 
 pub async fn run(opts: SetupOpts) -> anyhow::Result<()> {
     let host_info = ferrum_platform::detect().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let release = ferrum_platform::known_release(&host_info.codename)
+        .expect("detect only accepts known releases");
     require_root()?;
 
     let platform = Ubuntu;
@@ -50,10 +52,9 @@ pub async fn run(opts: SetupOpts) -> anyhow::Result<()> {
     println!("      {hostname}    A    {public_ip}\n");
     println!("  Ferrum will install the platform while you do.\n");
 
-    let codename = host_info.codename.clone();
     let already_installed = stage >= Stage::PlatformInstalled;
     let install = tokio::task::spawn_blocking(move || {
-        install_platform(&Ubuntu, &codename, swap_mb, already_installed)
+        install_platform(&Ubuntu, release, swap_mb, already_installed)
     });
 
     let timeout = if opts.non_interactive {
@@ -122,7 +123,7 @@ pub async fn run(opts: SetupOpts) -> anyhow::Result<()> {
 /// A host that persists its own iptables rules keeps 80 and 443 shut, and HTTP-01 needs them.
 fn install_platform(
     platform: &dyn Platform,
-    codename: &str,
+    release: &'static KnownRelease,
     swap_mb: Option<u64>,
     already_installed: bool,
 ) -> anyhow::Result<()> {
@@ -130,7 +131,7 @@ fn install_platform(
         swap::create(platform, mb)?;
     }
     if !already_installed {
-        nginx::install(platform, codename)?;
+        nginx::install(platform, release)?;
     }
     let opened = security::persisted::ensure_open(platform, &[80, 443])?;
     match (opened.v4, opened.v6) {
@@ -316,7 +317,8 @@ mod tests {
     #[test]
     fn the_install_opens_a_persisted_ruleset_after_nginx_and_only_when_there_is_one() {
         let p = FakePlatform::new();
-        install_platform(&p, "noble", None, false).unwrap();
+        let noble = ferrum_platform::known_release("noble").unwrap();
+        install_platform(&p, noble, None, false).unwrap();
         assert!(p.calls_matching("install_packages nginx").len() == 1);
         assert!(p.calls_matching("iptables_").is_empty());
         assert!(p.calls_matching("ip6tables_").is_empty());
@@ -324,7 +326,7 @@ mod tests {
         let own = "*filter\n-A INPUT -p tcp --dport 22 -j ACCEPT\n-A INPUT -j REJECT\nCOMMIT\n";
         p.write_file(Path::new(RULES_V4), own, 0o644).unwrap();
         p.write_file(Path::new(RULES_V6), own, 0o644).unwrap();
-        install_platform(&p, "noble", None, true).unwrap();
+        install_platform(&p, noble, None, true).unwrap();
         let calls = p.calls();
         assert_eq!(
             calls
