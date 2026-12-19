@@ -329,13 +329,27 @@ pub async fn serve(data_dir: &Path) -> anyhow::Result<()> {
         Ok(n) => tracing::info!(apps = n, "app units moved to one per process"),
         Err(e) => tracing::warn!(error = %e, "moving app units to one per process"),
     }
-    if let Err(e) = ferrum_core::apps::fill_file_records(&state, deps.platform.as_ref()).await {
-        tracing::warn!(error = %e, "recording what each app's ferrum.toml states");
-    }
-    if let Err(e) = ferrum_core::security::bans::start(&state, deps.platform.as_ref()).await {
-        tracing::warn!(error = %e, "refreshing fail2ban at start");
-    }
+    let start_guard = deps.gate.acquire_repair().await;
     let app_state = AppState::new(state.clone(), deps);
+    {
+        let state = state.clone();
+        let platform = app_state.platform.clone();
+        let gate = app_state.gate.clone();
+        tokio::spawn(async move {
+            if let Err(e) =
+                ferrum_core::upgrade::start_with_guard(&state, platform.clone(), &gate, start_guard)
+                    .await
+            {
+                tracing::warn!(error = %e, "running the Ubuntu upgrade repair");
+            }
+            if let Err(e) = ferrum_core::apps::fill_file_records(&state, platform.as_ref()).await {
+                tracing::warn!(error = %e, "recording what each app's ferrum.toml states");
+            }
+            if let Err(e) = ferrum_core::security::bans::start(&state, platform.as_ref()).await {
+                tracing::warn!(error = %e, "refreshing fail2ban at start");
+            }
+        });
+    }
     ferrum_core::certs::spawn_sweeper(
         state.clone(),
         app_state.platform.clone(),

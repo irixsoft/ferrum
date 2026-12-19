@@ -80,4 +80,11 @@ impl State {
         .await?;
         Ok(())
     }
+
+    pub async fn delete_setting(&self, key: &str) -> anyhow::Result<()> {
+        sqlx::query!("DELETE FROM settings WHERE key = ?", key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
