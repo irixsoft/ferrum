@@ -1,9 +1,10 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { Plus } from "lucide-react";
 import {
   ApiError,
   useApps,
+  useConnections,
   useCreateDatabase,
   useCreateFromDump,
   useCreateRole,
@@ -18,7 +19,10 @@ import {
   useRotateRole,
 } from "@/lib/api";
 import { GZIP_REFUSED, describeDump, sniffFile, type DumpFormat } from "@/lib/dump";
+import { busiest, pointText, roleLabel } from "@/lib/connections";
+import { useRange } from "@/lib/range";
 import { Handoff } from "@/components/Handoff";
+import { ChartKey, MetricChart, type Band } from "@/components/MetricChart";
 import { PageTitle } from "@/components/PageTitle";
 import { Card, CardBody, CardFoot, CardHeader } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
@@ -293,8 +297,6 @@ function DatabaseCard({ db, tunnel, tunnelUser }: { db: Database; tunnel: string
   const [adding, setAdding] = useState(false);
   const remove = useDeleteDatabase();
   const enable = useEnableExtension();
-  const active = db.connections_active;
-  const conns = active === null ? 0 : pct(active, db.connection_limit);
 
   return (
     <Card>
@@ -337,18 +339,7 @@ function DatabaseCard({ db, tunnel, tunnelUser }: { db: Database; tunnel: string
       />
       <CardBody>
         <div className="grid gap-5 sm:grid-cols-2">
-          <div>
-            <div className="flex items-baseline justify-between mb-1.5">
-              <span className="text-[13px] text-ink-3">Connections</span>
-              <span className="font-mono text-[12.5px] text-ink-4 tnum">
-                {active === null ? "—" : active} of {db.connection_limit}
-              </span>
-            </div>
-            <Meter value={conns} tone={conns > 80 ? "run" : "neutral"} />
-            <p className="text-[12.5px] text-ink-4 mt-2">
-              The limit is per role, so one leaking app cannot exhaust the cluster.
-            </p>
-          </div>
+          <Connections db={db} />
           <dl>
             <Row label="Linked to">
               {db.linked_apps.length ? (
@@ -420,6 +411,89 @@ function DatabaseCard({ db, tunnel, tunnelUser }: { db: Database; tunnel: string
         </p>
       </CardFoot>
     </Card>
+  );
+}
+
+const CONNECTION_BANDS: Band[] = [
+  { key: "busy", label: "Busy", varName: "--c-run", fill: true, stack: true },
+  { key: "idle", label: "Idle", varName: "--c-accent", fill: true, stack: true },
+  { key: "limit", label: "Limit", varName: "--c-fail", dash: true },
+];
+
+const CHART_HEIGHT = 140;
+
+function Connections({ db }: { db: Database }) {
+  const { range } = useRange();
+  const { data } = useConnections(db.name, range);
+  const [picked, setPicked] = useState<string | null>(null);
+  const [hovered, setHovered] = useState<number | null>(null);
+  const roles = data?.roles ?? [];
+  if (picked === null && roles.length) setPicked(busiest(roles) ?? null);
+  const role = roles.find((r) => r.role === picked) ?? roles[0];
+  const chart = useMemo(
+    () =>
+      role && {
+        t: role.points.map((p) => p.at),
+        values: {
+          busy: role.points.map((p) => p.busy),
+          idle: role.points.map((p) => p.idle),
+          limit: role.points.map(() => role.limit),
+        },
+      },
+    [role],
+  );
+  const total = role ? role.now.busy + role.now.idle : null;
+  const limit = role?.limit ?? db.connection_limit;
+  const used = total === null ? 0 : pct(total, limit);
+  const point = role && hovered !== null ? role.points[hovered] : undefined;
+
+  return (
+    <div className="min-w-0">
+      {roles.length > 1 ? (
+        <select
+          value={role?.role}
+          onChange={(e) => {
+            setPicked(e.target.value);
+            setHovered(null);
+          }}
+          aria-label="Role"
+          className={`${INPUT} w-full mb-3 font-mono text-[13px]`}
+        >
+          {roles.map((r) => (
+            <option key={r.role} value={r.role}>
+              {roleLabel(r)}
+            </option>
+          ))}
+        </select>
+      ) : null}
+      <div className="flex items-baseline justify-between mb-1.5">
+        <span className="text-[13px] text-ink-3">Connections</span>
+        <span className="font-mono text-[12.5px] text-ink-4 tnum">
+          {total === null ? "—" : total} of {limit}
+        </span>
+      </div>
+      <Meter value={used} tone={used > 80 ? "run" : "neutral"} />
+      {role && chart ? (
+        <div className="mt-4">
+          {role.points.length ? (
+            <MetricChart {...chart} bands={CONNECTION_BANDS} height={CHART_HEIGHT} unit="" onHover={setHovered} />
+          ) : (
+            <p className="grid place-items-center text-[12.5px] text-ink-4" style={{ height: CHART_HEIGHT }}>
+              Collecting — the first readings appear within a minute.
+            </p>
+          )}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+            <ChartKey bands={CONNECTION_BANDS} />
+            <span className="font-mono text-[12px] text-ink-4 tnum">
+              {point ? pointText(point, role.limit, range) : null}
+            </span>
+          </div>
+        </div>
+      ) : null}
+      <p className="text-[12.5px] text-ink-4 mt-2">
+        The limit is per role, so one leaking app cannot exhaust the cluster.
+      </p>
+    </div>
   );
 }
 

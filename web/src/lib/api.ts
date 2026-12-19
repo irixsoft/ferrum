@@ -10,6 +10,7 @@ import type {
   BuildLimits,
   BuildSettings,
   Database,
+  DatabaseConnections,
   DatabaseRole,
   Deploy,
   DeployOutcome,
@@ -144,6 +145,7 @@ export const keys = {
   help: ["help"] as const,
   helpTopic: (slug: string) => ["help", slug] as const,
   roles: (name: string) => ["databases", name, "roles"] as const,
+  connections: (name: string, range: MetricRange) => ["databases", name, "connections", range] as const,
 };
 
 export function useMe(enabled = true) {
@@ -294,6 +296,15 @@ export function useMetrics(scope: string, range: MetricRange) {
   return useQuery({
     queryKey: keys.metrics(scope, range),
     queryFn: () => request<MetricSeries>(path),
+    refetchInterval: 30_000,
+  });
+}
+
+/** Every role of the database with its connections now and its chart over `range`. */
+export function useConnections(database: string, range: MetricRange) {
+  return useQuery({
+    queryKey: keys.connections(database, range),
+    queryFn: () => request<DatabaseConnections>(`/databases/${database}/connections?range=${range}`),
     refetchInterval: 30_000,
   });
 }
