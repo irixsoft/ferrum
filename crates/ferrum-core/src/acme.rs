@@ -601,4 +601,18 @@ mod tests {
         let upgraded = state.get_setting(ACCOUNT_SETTING).await.unwrap().unwrap();
         assert!(crate::secrets::is_encrypted(&upgraded), "{upgraded}");
     }
+
+    #[tokio::test]
+    async fn a_sealed_acme_account_alone_refuses_to_start_without_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).await.unwrap();
+        store_account_json(&state, r#"{"key":"secret"}"#)
+            .await
+            .unwrap();
+        drop(state);
+        std::fs::remove_file(dir.path().join(crate::secrets::KEY_FILE)).unwrap();
+        let refused = State::open(dir.path()).await;
+        let message = format!("{:#}", refused.err().expect("no key, a sealed account"));
+        assert!(message.contains(crate::secrets::MISSING_KEY), "{message}");
+    }
 }
