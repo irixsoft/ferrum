@@ -1531,6 +1531,10 @@ mod tests {
         let p = Arc::new(FakePlatform::new());
         let health = Health::serve(200).await;
         let app = migrating_app(&state, &p, health.port, true).await;
+        sqlx::query("INSERT INTO toolchains (kind, version, path, size_bytes) VALUES ('node', '22.11.0', '/x', 1)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
         let ctx = ctx(&state, &p);
         let (_, d1) = deploy(&ctx, &app, "1111111").await;
         let (_, d2) = deploy(&ctx, &app, "2222222").await;

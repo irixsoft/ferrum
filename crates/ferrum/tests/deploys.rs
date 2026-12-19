@@ -7,8 +7,8 @@ use ferrum_platform::Exit;
 use serde_json::{Value, json};
 use support::github_stub::{HEAD_MESSAGE, HEAD_SHA};
 use support::{
-    Harness, StubHealth, WEBHOOK_SECRET, push_payload, signed_in, signed_in_and_connected,
-    static_app_json,
+    Harness, StubHealth, WEBHOOK_SECRET, new_app_json, push_payload, signed_in,
+    signed_in_and_connected, static_app_json,
 };
 
 async fn wait_for_state(h: &Harness, id: &str, cookie: &str, state: &str) -> Value {
@@ -653,4 +653,327 @@ async fn a_following_deploy_moves_a_locked_runtime_version() {
     assert_eq!(unlocked.status, StatusCode::OK, "{}", unlocked.json);
     assert_eq!(unlocked.json["runtime_version"], "1.4.5");
     assert_eq!(unlocked.json["follow_repo_file"], false);
+}
+
+async fn bun_web_app(h: &Harness, cookie: &str, version: &str, follow: bool) -> StubHealth {
+    let mut body: Value = serde_json::from_str(&new_app_json("ledger")).unwrap();
+    body["follow_repo_file"] = follow.into();
+    body["runtime"] = "bun".into();
+    body["toolchain"] = "bun".into();
+    body["runtime_version"] = version.into();
+    h.create_app_from(&body.to_string(), cookie).await;
+    let health = StubHealth::start(200).await;
+    h.force_port("ledger", health.port).await;
+    health
+}
+
+async fn deploy_ref(h: &Harness, cookie: &str, git_ref: &str) -> Value {
+    let res = h
+        .post_with_cookie(
+            "/api/apps/ledger/deploys",
+            &format!(r#"{{"ref":"{git_ref}"}}"#),
+            cookie,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.json);
+    let id = res.json["id"].as_str().unwrap().to_string();
+    let done = h.wait_for_deploy(&id, cookie).await;
+    assert_eq!(done["outcome"], "Live", "{done}");
+    done
+}
+
+async fn rollback_to(h: &Harness, cookie: &str, release_id: &str) -> Value {
+    let res = h
+        .post_with_cookie(
+            "/api/apps/ledger/rollback",
+            &format!(r#"{{"release_id":"{release_id}"}}"#),
+            cookie,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.json);
+    let id = res.json["id"].as_str().unwrap().to_string();
+    h.wait_for_deploy(&id, cookie).await
+}
+
+#[tokio::test]
+async fn a_deploy_records_its_runtime_on_the_release() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.4").await;
+    let _health = bun_web_app(&h, &cookie, "1.4.4", false).await;
+
+    deploy_ref(&h, &cookie, "0.3.2").await;
+
+    let releases = h
+        .get_with_cookie("/api/apps/ledger/releases", &cookie)
+        .await;
+    assert_eq!(releases.json[0]["runtime_kind"], "bun");
+    assert_eq!(releases.json[0]["runtime_version"], "1.4.4");
+
+    let app = h.get_with_cookie("/api/apps/ledger", &cookie).await;
+    assert_eq!(app.json["current_release"]["runtime_kind"], "bun");
+    assert_eq!(app.json["current_release"]["runtime_version"], "1.4.4");
+
+    let read_only = h.machine_token(true).await;
+    let listed = h
+        .get_with_bearer("/api/apps/ledger/releases", &read_only)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.json[0]["runtime_kind"], "bun");
+    assert_eq!(listed.json[0]["runtime_version"], "1.4.4");
+}
+
+#[tokio::test]
+async fn rolling_back_to_a_release_whose_runtime_is_not_installed_is_refused_before_touching_units()
+{
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.4").await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.5").await;
+    let _health = bun_web_app(&h, &cookie, "1.4.4", false).await;
+
+    let first = deploy_ref(&h, &cookie, "0.3.2").await;
+    let first_release = first["release_id"].as_str().unwrap().to_string();
+    let patch = h
+        .patch_with_cookie(
+            "/api/apps/ledger",
+            r#"{"runtime_version":"1.4.5"}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(patch.status, StatusCode::OK, "{}", patch.json);
+    let second = deploy_ref(&h, &cookie, "0.3.3").await;
+    let second_release = second["release_id"].as_str().unwrap().to_string();
+
+    sqlx::query("DELETE FROM toolchains WHERE kind = 'bun' AND version = '1.4.4'")
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+
+    let before = h.platform.calls().len();
+    let done = rollback_to(&h, &cookie, &first_release).await;
+    assert_eq!(done["outcome"], "Failed", "{done}");
+    assert_eq!(
+        done["failure_reason"],
+        "Release 0.3.2 runs on Bun 1.4.4, which is not installed. Install it from System → Runtimes, then roll back again."
+    );
+    let calls: Vec<String> = h.platform.calls().into_iter().skip(before).collect();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("write_file /etc/systemd/system/")
+                || c.starts_with("service ")
+                || c.starts_with("symlink_swap")),
+        "{calls:#?}"
+    );
+    let app = h.get_with_cookie("/api/apps/ledger", &cookie).await.json;
+    assert_eq!(app["runtime_version"], "1.4.5");
+    assert_eq!(app["current_release"]["id"], second_release);
+}
+
+#[tokio::test]
+async fn rolling_back_a_following_app_to_an_uninstalled_manifest_runtime_is_refused() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.4").await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.5").await;
+    let _health = bun_web_app(&h, &cookie, "1.4.4", true).await;
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "runtime = \"bun\"\nversion = \"1.4.4\"\n")]);
+    let first = deploy_ref(&h, &cookie, "0.3.2").await;
+    let first_release = first["release_id"].as_str().unwrap().to_string();
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "runtime = \"bun\"\nversion = \"1.4.5\"\n")]);
+    deploy_ref(&h, &cookie, "0.3.3").await;
+
+    sqlx::query("DELETE FROM toolchains WHERE kind = 'bun' AND version = '1.4.4'")
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+
+    let before = h.platform.calls().len();
+    let done = rollback_to(&h, &cookie, &first_release).await;
+    assert_eq!(done["outcome"], "Failed", "{done}");
+    assert_eq!(
+        done["failure_reason"],
+        "ferrum.toml asks for Bun 1.4.4, which is not installed. Install it from System → Runtimes, then deploy again."
+    );
+    let calls: Vec<String> = h.platform.calls().into_iter().skip(before).collect();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("write_file /etc/systemd/system/")
+                || c.starts_with("service ")
+                || c.starts_with("symlink_swap")),
+        "{calls:#?}"
+    );
+    let app = h.get_with_cookie("/api/apps/ledger", &cookie).await.json;
+    assert_eq!(app["runtime_version"], "1.4.5");
+}
+
+#[tokio::test]
+async fn rolling_back_to_a_release_without_a_recorded_runtime_skips_the_check() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.4").await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.5").await;
+    let _health = bun_web_app(&h, &cookie, "1.4.4", false).await;
+
+    let first = deploy_ref(&h, &cookie, "0.3.2").await;
+    let first_release = first["release_id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE releases SET runtime_kind = NULL, runtime_version = NULL WHERE id = ?")
+        .bind(&first_release)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+
+    let listed = h
+        .get_with_cookie("/api/apps/ledger/releases", &cookie)
+        .await;
+    assert!(listed.json[0]["runtime_kind"].is_null());
+    assert!(listed.json[0]["runtime_version"].is_null());
+
+    let patch = h
+        .patch_with_cookie(
+            "/api/apps/ledger",
+            r#"{"runtime_version":"1.4.5"}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(patch.status, StatusCode::OK, "{}", patch.json);
+    deploy_ref(&h, &cookie, "0.3.3").await;
+
+    sqlx::query("DELETE FROM toolchains WHERE kind = 'bun'")
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+
+    let done = rollback_to(&h, &cookie, &first_release).await;
+    assert_eq!(done["outcome"], "Live", "{done}");
+    let app = h.get_with_cookie("/api/apps/ledger", &cookie).await.json;
+    assert_eq!(app["current_release"]["id"], first_release);
+    assert_eq!(app["runtime_version"], "1.4.5");
+
+    let id = done["id"].as_str().unwrap();
+    let log = h
+        .stream_with_cookie(&format!("/api/deploys/{id}/log"), &cookie)
+        .await;
+    assert!(!log.text.contains("Runtime:"), "{}", log.text);
+}
+
+#[tokio::test]
+async fn rolling_back_a_following_app_with_runtime_only_manifest_uses_the_releases_version() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.4").await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.5").await;
+    let _health = bun_web_app(&h, &cookie, "1.4.4", true).await;
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "runtime = \"bun\"\n")]);
+    let first = deploy_ref(&h, &cookie, "0.3.2").await;
+    let first_release = first["release_id"].as_str().unwrap().to_string();
+
+    let patch = h
+        .patch_with_cookie(
+            "/api/apps/ledger",
+            r#"{"runtime_version":"1.4.5"}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(patch.status, StatusCode::OK, "{}", patch.json);
+    deploy_ref(&h, &cookie, "0.3.3").await;
+
+    let done = rollback_to(&h, &cookie, &first_release).await;
+    assert_eq!(done["outcome"], "Live", "{done}");
+
+    let app = h.get_with_cookie("/api/apps/ledger", &cookie).await.json;
+    assert_eq!(app["runtime"], "bun");
+    assert_eq!(app["runtime_version"], "1.4.4");
+    assert_eq!(app["file_record"], json!({ "runtime": "bun" }));
+    let unit = h
+        .platform
+        .written("/etc/systemd/system/ferrum-app-ledger-web.service")
+        .unwrap();
+    assert!(unit.contains("runtimes/bun/1.4.4"), "{unit}");
+}
+
+#[tokio::test]
+async fn rolling_back_a_non_following_app_switches_to_the_releases_runtime_and_logs_it() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.4").await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.5").await;
+    let _health = bun_web_app(&h, &cookie, "1.4.4", false).await;
+
+    let first = deploy_ref(&h, &cookie, "0.3.2").await;
+    let first_release = first["release_id"].as_str().unwrap().to_string();
+    let patch = h
+        .patch_with_cookie(
+            "/api/apps/ledger",
+            r#"{"runtime_version":"1.4.5"}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(patch.status, StatusCode::OK, "{}", patch.json);
+    deploy_ref(&h, &cookie, "0.3.3").await;
+
+    let done = rollback_to(&h, &cookie, &first_release).await;
+    assert_eq!(done["outcome"], "Live", "{done}");
+
+    let app = h.get_with_cookie("/api/apps/ledger", &cookie).await.json;
+    assert_eq!(app["runtime"], "bun");
+    assert_eq!(app["runtime_version"], "1.4.4");
+    let unit = h
+        .platform
+        .written("/etc/systemd/system/ferrum-app-ledger-web.service")
+        .unwrap();
+    assert!(unit.contains("runtimes/bun/1.4.4"), "{unit}");
+
+    let id = done["id"].as_str().unwrap();
+    let log = h
+        .stream_with_cookie(&format!("/api/deploys/{id}/log"), &cookie)
+        .await;
+    assert!(
+        log.text
+            .contains("Runtime: Bun 1.4.5 → 1.4.4, from release 0.3.2"),
+        "{}",
+        log.text
+    );
+}
+
+#[tokio::test]
+async fn rolling_back_a_following_app_whose_manifest_states_the_runtime_logs_the_manifest_source() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.4").await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.5").await;
+    let _health = bun_web_app(&h, &cookie, "1.4.4", true).await;
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "runtime = \"bun\"\nversion = \"1.4.4\"\n")]);
+    let first = deploy_ref(&h, &cookie, "0.3.2").await;
+    let first_release = first["release_id"].as_str().unwrap().to_string();
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "runtime = \"bun\"\nversion = \"1.4.5\"\n")]);
+    deploy_ref(&h, &cookie, "0.3.3").await;
+
+    let done = rollback_to(&h, &cookie, &first_release).await;
+    assert_eq!(done["outcome"], "Live", "{done}");
+
+    let app = h.get_with_cookie("/api/apps/ledger", &cookie).await.json;
+    assert_eq!(app["runtime"], "bun");
+    assert_eq!(app["runtime_version"], "1.4.4");
+    let unit = h
+        .platform
+        .written("/etc/systemd/system/ferrum-app-ledger-web.service")
+        .unwrap();
+    assert!(unit.contains("runtimes/bun/1.4.4"), "{unit}");
+
+    let id = done["id"].as_str().unwrap();
+    let log = h
+        .stream_with_cookie(&format!("/api/deploys/{id}/log"), &cookie)
+        .await;
+    assert!(
+        log.text
+            .contains("Runtime: Bun 1.4.5 → 1.4.4, from ferrum.toml at 0.3.2"),
+        "{}",
+        log.text
+    );
 }

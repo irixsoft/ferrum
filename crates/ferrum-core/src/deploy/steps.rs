@@ -127,6 +127,36 @@ impl Job {
             target.git_ref
         ))
         .await?;
+        let target_dir = PathBuf::from(&target.dir);
+        let manifest = if self.follows {
+            let work = work_dir(&target_dir, &self.app.root);
+            match manifest::read_dir(self.ctx.platform.as_ref(), &work) {
+                Ok(found) => found,
+                Err(e) => return self.refuse(format!("{e:#}")).await,
+            }
+        } else {
+            None
+        };
+        let rollback_runtime = match self
+            .resolve_rollback_runtime(&target, manifest.as_ref())
+            .await?
+        {
+            Ok(rt) => rt,
+            Err(reason) => return self.refuse(reason).await,
+        };
+        if let Some(m) = &manifest {
+            if let Some(reason) = self.missing_target(m) {
+                return self.refuse(reason).await;
+            }
+            if let Some(reason) = self.missing_variables(m).await? {
+                return self.refuse(reason).await;
+            }
+            if rollback_runtime.is_none()
+                && let Some(reason) = self.missing_toolchain(m).await?
+            {
+                return self.refuse(reason).await;
+            }
+        }
         for state in [
             DeployState::Cloning,
             DeployState::InstallingSystemPackages,
@@ -166,9 +196,166 @@ impl Job {
             )
             .await?;
         }
-        let target_dir = PathBuf::from(&target.dir);
-        self.manifest_step(&target_dir).await?;
+        self.apply_rollback_configuration(&target.git_ref, manifest, rollback_runtime)
+            .await?;
         self.tail(target).await
+    }
+
+    async fn resolve_rollback_runtime(
+        &self,
+        target: &Release,
+        manifest: Option<&Manifest>,
+    ) -> anyhow::Result<Result<Option<RollbackRuntime>, String>> {
+        let Some((recorded_kind, recorded_version)) = &target.runtime else {
+            return Ok(Ok(None));
+        };
+        if let Some(m) = manifest.filter(|m| m.runtime.is_some() || m.version.is_some()) {
+            let kind = m.runtime.unwrap_or(*recorded_kind);
+            let Some(version) = m
+                .version
+                .as_deref()
+                .or((kind == *recorded_kind).then_some(recorded_version.as_str()))
+            else {
+                return Ok(Err(format!(
+                    "{TOML_NAME} names the runtime {kind} without a version; add `version`."
+                )));
+            };
+            if toolchain::find(&self.ctx.state, kind, version)
+                .await?
+                .is_none()
+            {
+                return Ok(Err(missing_manifest_toolchain(kind, version)));
+            }
+            return Ok(Ok(Some(RollbackRuntime {
+                kind,
+                version: version.to_string(),
+                from_manifest: true,
+            })));
+        }
+        if toolchain::find(&self.ctx.state, *recorded_kind, recorded_version)
+            .await?
+            .is_none()
+        {
+            return Ok(Err(format!(
+                "Release {} runs on {} {recorded_version}, which is not installed. Install it from System → Runtimes, then roll back again.",
+                target.git_ref,
+                recorded_kind.label()
+            )));
+        }
+        Ok(Ok(Some(RollbackRuntime {
+            kind: *recorded_kind,
+            version: recorded_version.clone(),
+            from_manifest: false,
+        })))
+    }
+
+    async fn apply_rollback_configuration(
+        &mut self,
+        tag: &str,
+        manifest: Option<Manifest>,
+        rollback_runtime: Option<RollbackRuntime>,
+    ) -> anyhow::Result<()> {
+        if self.follows {
+            match manifest {
+                Some(mut manifest) => {
+                    let origin = match &rollback_runtime {
+                        Some(rt) => {
+                            manifest.runtime = Some(rt.kind);
+                            manifest.version = Some(rt.version.clone());
+                            if rt.from_manifest {
+                                RuntimeOrigin::ManifestAt(tag)
+                            } else {
+                                RuntimeOrigin::Release(tag)
+                            }
+                        }
+                        None => RuntimeOrigin::ManifestAt(tag),
+                    };
+                    self.apply_manifest(&manifest, origin).await?;
+                }
+                None => {
+                    self.say("No ferrum.toml in this tag; the configuration stays as it is")
+                        .await?;
+                    let empty = FileRecord::default();
+                    if let Some(rt) = rollback_runtime
+                        && (rt.kind, rt.version.as_str())
+                            != (self.app.toolchain, self.app.runtime_version.as_str())
+                    {
+                        self.apply_rollback_runtime(tag, rt, Some(Some(empty)))
+                            .await?;
+                    } else {
+                        apps::set_file_record(&self.ctx.state, &self.app.id, &empty).await?;
+                        let mut recorded = self.app.clone();
+                        recorded.file_record = Some(empty);
+                        self.before_manifest = Some(std::mem::replace(&mut self.app, recorded));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(rt) = rollback_runtime
+            && (rt.kind, rt.version.as_str())
+                != (self.app.toolchain, self.app.runtime_version.as_str())
+        {
+            self.apply_rollback_runtime(tag, rt, None).await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_rollback_runtime(
+        &mut self,
+        tag: &str,
+        rt: RollbackRuntime,
+        file_record: Option<Option<FileRecord>>,
+    ) -> anyhow::Result<()> {
+        let applied = apps::update(
+            &self.ctx.state,
+            &self.app.slug,
+            apps::AppChanges {
+                runtime: Some(rt.kind),
+                toolchain: Some(rt.kind),
+                runtime_version: Some(rt.version),
+                file_record,
+                ..apps::AppChanges::default()
+            },
+        )
+        .await?;
+        if let Some(line) = runtime_line(
+            (self.app.toolchain, &self.app.runtime_version),
+            (applied.toolchain, &applied.runtime_version),
+            RuntimeOrigin::Release(tag),
+        ) {
+            self.say(&line).await?;
+        }
+        self.before_manifest = Some(std::mem::replace(&mut self.app, applied));
+        write_env(&self.ctx.state, self.ctx.platform.as_ref(), &self.app).await
+    }
+
+    async fn apply_manifest(
+        &mut self,
+        manifest: &Manifest,
+        origin: RuntimeOrigin<'_>,
+    ) -> anyhow::Result<()> {
+        let platform = self.ctx.platform.as_ref();
+        let applied =
+            match apps::apply_manifest(&self.ctx.state, platform, &self.app, manifest).await {
+                Ok(applied) => applied,
+                Err(e) => {
+                    return self
+                        .refuse(format!("{TOML_NAME} was not accepted: {e:#}"))
+                        .await;
+                }
+            };
+        self.say(&describe_manifest(manifest, &applied)).await?;
+        if let Some(line) = runtime_line(
+            (self.app.toolchain, &self.app.runtime_version),
+            (applied.toolchain, &applied.runtime_version),
+            origin,
+        ) {
+            self.say(&line).await?;
+        }
+        self.before_manifest = Some(std::mem::replace(&mut self.app, applied));
+        write_env(&self.ctx.state, self.ctx.platform.as_ref(), &self.app).await
     }
 
     /// The tag's own description of the app, applied when the app followed its file as the
@@ -203,26 +390,8 @@ impl Job {
         if let Some(reason) = self.missing_toolchain(&manifest).await? {
             return self.refuse(reason).await;
         }
-        let platform = self.ctx.platform.as_ref();
-        let applied =
-            match apps::apply_manifest(&self.ctx.state, platform, &self.app, &manifest).await {
-                Ok(applied) => applied,
-                Err(e) => {
-                    return self
-                        .refuse(format!("{TOML_NAME} was not accepted: {e:#}"))
-                        .await;
-                }
-            };
-        self.say(&describe_manifest(&manifest, &applied)).await?;
-        if let Some(line) = runtime_line(
-            (self.app.toolchain, &self.app.runtime_version),
-            (applied.toolchain, &applied.runtime_version),
-        ) {
-            self.say(&line).await?;
-        }
-        self.before_manifest = Some(std::mem::replace(&mut self.app, applied));
-        write_env(&self.ctx.state, self.ctx.platform.as_ref(), &self.app).await?;
-        Ok(())
+        self.apply_manifest(&manifest, RuntimeOrigin::Manifest)
+            .await
     }
 
     /// A required variable with neither a value nor a default; the deploy stops before anything
@@ -276,10 +445,7 @@ impl Job {
         {
             return Ok(None);
         }
-        Ok(Some(format!(
-            "{TOML_NAME} asks for {} {version}, which is not installed. Install it from System → Runtimes, then deploy again.",
-            kind.label()
-        )))
+        Ok(Some(missing_manifest_toolchain(kind, version)))
     }
 
     /// A served domain or a stored path pointing at a process the file no longer names.
@@ -310,7 +476,7 @@ impl Job {
         None
     }
 
-    async fn refuse(&mut self, reason: String) -> anyhow::Result<()> {
+    async fn refuse<T>(&mut self, reason: String) -> anyhow::Result<T> {
         self.refused = true;
         events::emit(
             &self.ctx.state,
@@ -1090,8 +1256,32 @@ fn describe_manifest(manifest: &Manifest, applied: &App) -> String {
     )
 }
 
-/// `None` when the file left the runtime as it was.
-fn runtime_line(before: (RuntimeKind, &str), after: (RuntimeKind, &str)) -> Option<String> {
+struct RollbackRuntime {
+    kind: RuntimeKind,
+    version: String,
+    from_manifest: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeOrigin<'a> {
+    Manifest,
+    ManifestAt(&'a str),
+    Release(&'a str),
+}
+
+fn missing_manifest_toolchain(kind: RuntimeKind, version: &str) -> String {
+    format!(
+        "{TOML_NAME} asks for {} {version}, which is not installed. Install it from System → Runtimes, then deploy again.",
+        kind.label()
+    )
+}
+
+/// `None` when the runtime did not change.
+fn runtime_line(
+    before: (RuntimeKind, &str),
+    after: (RuntimeKind, &str),
+    origin: RuntimeOrigin<'_>,
+) -> Option<String> {
     if before == after {
         return None;
     }
@@ -1100,8 +1290,13 @@ fn runtime_line(before: (RuntimeKind, &str), after: (RuntimeKind, &str)) -> Opti
     } else {
         format!("{} {}", after.0.label(), after.1)
     };
+    let from = match origin {
+        RuntimeOrigin::Manifest => format!("from {TOML_NAME}"),
+        RuntimeOrigin::ManifestAt(tag) => format!("from {TOML_NAME} at {tag}"),
+        RuntimeOrigin::Release(tag) => format!("from release {tag}"),
+    };
     Some(format!(
-        "Runtime: {} {} → {new}, from {TOML_NAME}",
+        "Runtime: {} {} → {new}, {from}",
         before.0.label(),
         before.1
     ))
@@ -1167,15 +1362,47 @@ mod tests {
     #[test]
     fn the_runtime_line_names_a_changed_version_or_kind_and_nothing_else() {
         assert_eq!(
-            runtime_line((RuntimeKind::Bun, "1.4.4"), (RuntimeKind::Bun, "1.4.2")).as_deref(),
+            runtime_line(
+                (RuntimeKind::Bun, "1.4.4"),
+                (RuntimeKind::Bun, "1.4.2"),
+                RuntimeOrigin::Manifest,
+            )
+            .as_deref(),
             Some("Runtime: Bun 1.4.4 → 1.4.2, from ferrum.toml")
         );
         assert_eq!(
-            runtime_line((RuntimeKind::Node, "22.11.0"), (RuntimeKind::Bun, "1.4.5")).as_deref(),
+            runtime_line(
+                (RuntimeKind::Node, "22.11.0"),
+                (RuntimeKind::Bun, "1.4.5"),
+                RuntimeOrigin::Manifest,
+            )
+            .as_deref(),
             Some("Runtime: Node 22.11.0 → Bun 1.4.5, from ferrum.toml")
         );
         assert_eq!(
-            runtime_line((RuntimeKind::Bun, "1.4.5"), (RuntimeKind::Bun, "1.4.5")),
+            runtime_line(
+                (RuntimeKind::Bun, "1.4.5"),
+                (RuntimeKind::Bun, "1.4.4"),
+                RuntimeOrigin::ManifestAt("0.3.2"),
+            )
+            .as_deref(),
+            Some("Runtime: Bun 1.4.5 → 1.4.4, from ferrum.toml at 0.3.2")
+        );
+        assert_eq!(
+            runtime_line(
+                (RuntimeKind::Bun, "1.4.5"),
+                (RuntimeKind::Bun, "1.4.4"),
+                RuntimeOrigin::Release("0.3.2"),
+            )
+            .as_deref(),
+            Some("Runtime: Bun 1.4.5 → 1.4.4, from release 0.3.2")
+        );
+        assert_eq!(
+            runtime_line(
+                (RuntimeKind::Bun, "1.4.5"),
+                (RuntimeKind::Bun, "1.4.5"),
+                RuntimeOrigin::Manifest,
+            ),
             None
         );
     }
