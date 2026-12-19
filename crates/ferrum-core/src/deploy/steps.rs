@@ -454,7 +454,7 @@ impl Job {
 
     /// A served domain or a stored path pointing at a process the file no longer names.
     fn missing_target(&self, manifest: &Manifest) -> Option<String> {
-        if !manifest.states_processes() {
+        if !manifest.record.processes {
             return None;
         }
         let named = |name: &str| manifest.processes.iter().any(|p| p.name == name);
@@ -1269,7 +1269,7 @@ fn describe_manifest(manifest: &Manifest, applied: &App) -> String {
     if let Some(limit) = &manifest.upload_limit {
         tail.push_str(&format!("; uploads up to {}", limit.display()));
     }
-    if !manifest.states_processes() {
+    if !manifest.record.processes && manifest.record.start.is_none() {
         return format!("{file} read; it names no processes, so the list stays as it is{tail}");
     }
     let processes: Vec<String> = applied

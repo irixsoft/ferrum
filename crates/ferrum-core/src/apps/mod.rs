@@ -706,6 +706,18 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
 /// The repo's file replaces the process list and paths when it states them, and each command
 /// it states; everything it is silent on keeps its stored value. `[database]` speaks for the
 /// first linked database only, so two databases never claim the same labels.
+fn with_web_start(current: &[Process], start: &str) -> Vec<NewProcess> {
+    let mut kept: Vec<NewProcess> = current.iter().map(NewProcess::from).collect();
+    match kept.iter_mut().find(|p| p.name == WEB && !p.is_folder()) {
+        Some(web) => web.start = Some(start.to_string()),
+        None => {
+            kept.retain(|p| p.name != WEB);
+            kept.insert(0, NewProcess::web(start, None));
+        }
+    }
+    kept
+}
+
 pub async fn apply_manifest(
     state: &State,
     platform: &dyn Platform,
@@ -730,11 +742,13 @@ pub async fn apply_manifest(
     if manifest.commands.migrate.is_some() {
         commands.migrate = manifest.commands.migrate.clone();
     }
-    let (processes, routes) = if manifest.states_processes() {
+    let (processes, routes) = if manifest.record.processes {
         (
             Some(manifest.processes.clone()),
-            Some(manifest.routes.clone()),
+            manifest.record.paths.then(|| manifest.routes.clone()),
         )
+    } else if let Some(start) = &manifest.record.start {
+        (Some(with_web_start(&app.processes, start)), None)
     } else {
         (None, None)
     };
@@ -1573,6 +1587,87 @@ pub(crate) mod tests {
                 "{file}: {e:#}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_stating_only_start_changes_the_web_start_and_keeps_the_rest() {
+        let (_d, state) = state().await;
+        create(&state, new_app("ledger", &[("/", "main", false)]))
+            .await
+            .unwrap();
+        let mut web = NewProcess::web("bun run start", Some("/health"));
+        web.dir = "apps/web".into();
+        let app = update(
+            &state,
+            "ledger",
+            AppChanges {
+                processes: Some(vec![web, NewProcess::worker("jobs", "bun run jobs")]),
+                ..AppChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let toml = crate::manifest::parse_toml("start = \"bun run serve\"\n").unwrap();
+        let manifest = crate::manifest::from_toml(&toml).unwrap();
+        let p = ferrum_platform::FakePlatform::new();
+        let applied = apply_manifest(&state, &p, &app, &manifest).await.unwrap();
+
+        let web = applied.process("web").unwrap();
+        assert_eq!(web.start(), Some("bun run serve"));
+        assert_eq!(web.dir, "apps/web");
+        assert_eq!(web.health_path.as_deref(), Some("/health"));
+        assert_eq!(
+            applied.process("jobs").and_then(Process::start),
+            Some("bun run jobs")
+        );
+        assert_eq!(applied.routes, app.routes);
+    }
+
+    #[tokio::test]
+    async fn a_file_naming_processes_without_paths_keeps_the_apps_paths() {
+        let (_d, state) = state().await;
+        create(&state, new_app("ledger", &[("/", "main", false)]))
+            .await
+            .unwrap();
+        let mut api = NewProcess::worker("api", "bun run api");
+        api.port = true;
+        let app = update(
+            &state,
+            "ledger",
+            AppChanges {
+                processes: Some(vec![NewProcess::web("bun run start", None), api]),
+                routes: Some(vec![
+                    NewRoute {
+                        path: "/".into(),
+                        process: "web".into(),
+                        websocket: false,
+                    },
+                    NewRoute {
+                        path: "/api".into(),
+                        process: "api".into(),
+                        websocket: false,
+                    },
+                ]),
+                ..AppChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let toml = crate::manifest::parse_toml(
+            "[processes.web]\nstart = \"bun run serve\"\n[processes.api]\nstart = \"bun run api\"\nport = true\n",
+        )
+        .unwrap();
+        let manifest = crate::manifest::from_toml(&toml).unwrap();
+        let p = ferrum_platform::FakePlatform::new();
+        let applied = apply_manifest(&state, &p, &app, &manifest).await.unwrap();
+
+        assert_eq!(
+            applied.process("web").and_then(Process::start),
+            Some("bun run serve")
+        );
+        assert_eq!(applied.routes, app.routes);
     }
 
     #[tokio::test]
