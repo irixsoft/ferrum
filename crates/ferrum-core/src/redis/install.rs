@@ -35,7 +35,7 @@ mod tests {
         let repo = calls
             .iter()
             .position(|c| {
-                c == "add_apt_repo redis https://packages.redis.io/gpg https://packages.redis.io/deb noble main"
+                c == "add_apt_repo redis https://packages.redis.io/keys/deb https://packages.redis.io/deb noble main"
             })
             .unwrap();
         let mask = calls
@@ -51,6 +51,16 @@ mod tests {
             .position(|c| c == "set_sysctl vm.overcommit_memory 1")
             .unwrap();
         assert!(repo < mask && mask < pkg && pkg < sysctl, "{calls:#?}");
+    }
+
+    #[test]
+    fn install_uses_the_resolute_redis_suite_on_ubuntu_2604() {
+        let p = FakePlatform::new();
+        ensure_installed(&p, "resolute").unwrap();
+        assert!(p.calls().contains(
+            &"add_apt_repo redis https://packages.redis.io/keys/deb https://packages.redis.io/deb resolute main"
+                .to_string()
+        ));
     }
 
     #[test]

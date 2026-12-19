@@ -31,8 +31,10 @@ pub enum SecurityError {
         ROOT_AUTHORIZED_KEYS
     )]
     NoKeys,
-    #[error("{0} is not an IP address.")]
-    BadAddress(String),
+    #[error("{0} is not an IP address or range.")]
+    BadEntry(String),
+    #[error("fail2ban is off; turn it on first.")]
+    Fail2banOff,
     #[error("{0} is not banned.")]
     NotBanned(String),
     #[error("The host refused: {0}")]
@@ -57,10 +59,11 @@ pub struct RuleView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Bans {
-    pub installed: bool,
+    pub on: bool,
     pub jails: Vec<String>,
     pub banned: Vec<Ban>,
     pub allowlist: Vec<String>,
+    pub settings: bans::Settings,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,23 +88,27 @@ pub struct Security {
 
 static LAST_SSHD_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
-/// The read side tolerates a failing `sshd -T`; every write side reads it strictly.
-pub fn sshd_or_default(platform: &dyn Platform) -> Sshd {
+pub(super) fn read_sshd(platform: &dyn Platform) -> Option<Sshd> {
     match platform.sshd_effective() {
         Ok(sshd) => {
             *LAST_SSHD_ERROR.lock().unwrap() = None;
-            sshd
+            Some(sshd)
         }
         Err(e) => {
             if changed(&mut LAST_SSHD_ERROR.lock().unwrap(), &e.to_string()) {
                 tracing::warn!(error = %e, "reading the effective sshd config");
             }
-            Sshd {
-                port: 22,
-                password_auth: true,
-            }
+            None
         }
     }
+}
+
+/// The read side tolerates a failing `sshd -T`; every write side reads it strictly.
+pub fn sshd_or_default(platform: &dyn Platform) -> Sshd {
+    read_sshd(platform).unwrap_or(Sshd {
+        port: 22,
+        password_auth: true,
+    })
 }
 
 /// The status is polled, so a failure is logged when it appears or changes, not on every poll.
@@ -114,7 +121,14 @@ fn changed(last: &mut Option<String>, error: &str) -> bool {
 }
 
 pub async fn status(state: &State, platform: &dyn Platform) -> anyhow::Result<Security> {
-    let sshd = sshd_or_default(platform);
+    let probed = read_sshd(platform);
+    if let Some(sshd) = probed {
+        bans::sync_ssh_port(state, platform, sshd.port).await?;
+    }
+    let sshd = probed.unwrap_or(Sshd {
+        port: 22,
+        password_auth: true,
+    });
     Ok(Security {
         firewall: firewall::status(platform, sshd)?,
         bans: bans::status(state, platform).await?,

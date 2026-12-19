@@ -11,6 +11,7 @@ install = "bun install --frozen-lockfile"
 build = "bun run --filter web build"
 migrate = "bun run db:migrate"        # runs once per deploy, before any process restarts
 packages = ["ffmpeg", "libvips42"]    # Ubuntu packages, installed before the build
+upload_limit = "600M"                 # the largest request body nginx passes on; 64M when left out
 
 [processes.web]
 start = "bun run start"
@@ -56,9 +57,10 @@ optional = true
 
 ## What each key does
 
-- `runtime`, `version`: the toolchain the app builds and runs with. Toolchains are private to Ferrum, never on the system PATH. A tag that names one not yet installed is refused before anything is built; install it on the Runtimes page, then push again. Node toolchains carry `pnpm` and `yarn` through corepack, which follows the `packageManager` field of `package.json`.
+- `runtime`, `version`: the toolchain the app builds and runs with. Toolchains are private to Ferrum, never on the system PATH. A tag that names one not yet installed is refused before anything is built; install it from System → Runtimes, then push again. Node toolchains carry `pnpm` and `yarn` through corepack, which follows the `packageManager` field of `package.json`.
 - `install`, `build`, `migrate`: run as the app's own user, through `sh -c`, in the release directory. A key you leave out keeps what the panel has.
 - `packages`: Ubuntu packages, one name each (`^[a-z0-9][a-z0-9+._-]*$`), installed before the build on every deploy. A package dropped from the list is kept and the app's page says so, with an Uninstall button; a deploy never removes anything. A key left out keeps the panel's list.
+- `upload_limit`: the largest request body the app accepts, on every path and every name it serves: a whole number followed by `K`, `M` or `G`, from `1M` to `10G`. It becomes the app's `client_max_body_size` in nginx; any other value refuses the deploy before anything is built. Left out, the app gets 64 MB; turning "Follow the repo's file" off keeps the last limit. The nginx tab shows the limit in use. Your own nginx directives are never touched, so a `client_max_body_size` you set inside a `location` there still applies to that location.
 - `[env]`: the variables your code reads. Each key goes in one place: a bare name in `required`, or a table `[env.NAME]` when it has a sentence (`about`, shown on the Environment tab), a non-secret `default`, or `optional = true`. A table alone already makes its key required; you do not list it in `required` as well.
   - **A required key with no value and no default refuses the deploy before anything is built**, naming the key.
   - `optional = true` is for a key the app runs without: it is shown with its sentence and never holds a deploy back.

@@ -4,7 +4,7 @@ use crate::server::{AppState, Install, Job, JobStatus};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State as Extract};
 use axum::http::StatusCode;
-use axum::{Json, Router, routing::get, routing::post};
+use axum::{Json, Router, routing::delete, routing::get, routing::post, routing::put};
 use ferrum_core::security::firewall::NewRule;
 use ferrum_core::security::{
     self, Firewall, Security, SecurityError, bans, firewall, ssh, updates,
@@ -22,9 +22,14 @@ pub fn router() -> Router<AppState> {
             post(add_rule).delete(remove_rule),
         )
         .route("/api/security/fail2ban", post(enable_fail2ban))
+        .route(
+            "/api/security/fail2ban/settings",
+            put(save_fail2ban_settings),
+        )
         .route("/api/security/updates", post(enable_updates))
         .route("/api/security/bans/{ip}/unban", post(unban))
-        .route("/api/security/allowlist", post(allowlist))
+        .route("/api/security/allowlist", post(allow))
+        .route("/api/security/allowlist/{entry}", delete(disallow))
         .route(
             "/api/security/ssh/disable-passwords",
             post(disable_passwords),
@@ -46,18 +51,18 @@ struct Jobs {
 }
 
 pub(crate) async fn view(app: &AppState) -> ApiResult<View> {
-    let security = security::status(&app.db, app.platform.as_ref())
-        .await
-        .map_err(security_error)?;
-    let jobs = app.hardening.lock().unwrap();
-    Ok(View {
-        security,
-        jobs: Jobs {
+    let jobs = {
+        let jobs = app.hardening.lock().unwrap();
+        Jobs {
             firewall: jobs.get(&Job::Firewall).into(),
             fail2ban: jobs.get(&Job::Fail2ban).into(),
             updates: jobs.get(&Job::Updates).into(),
-        },
-    })
+        }
+    };
+    let security = security::status(&app.db, app.platform.as_ref())
+        .await
+        .map_err(security_error)?;
+    Ok(View { security, jobs })
 }
 
 async fn status(Extract(app): Extract<AppState>, _: Caller) -> ApiResult<Json<View>> {
@@ -152,10 +157,12 @@ async fn enable_fail2ban(
     caller: Caller,
 ) -> ApiResult<(StatusCode, Json<View>)> {
     caller.person()?;
-    let allowlist = bans::allowlist(&app.db).await?;
+    let db = app.db.clone();
     let platform = app.platform.clone();
+    let runtime = tokio::runtime::Handle::current();
     start(&app, Job::Fail2ban, "fail2ban", move || {
-        bans::enable(platform.as_ref(), &allowlist)
+        bans::install(platform.as_ref())?;
+        runtime.block_on(bans::turn_on(&db, platform.as_ref()))
     })?;
     accepted(&app).await
 }
@@ -187,17 +194,42 @@ struct Address {
     ip: String,
 }
 
-async fn allowlist(
+async fn save_fail2ban_settings(
+    Extract(app): Extract<AppState>,
+    caller: Caller,
+    body: Result<Json<bans::Settings>, JsonRejection>,
+) -> ApiResult<Json<View>> {
+    caller.person()?;
+    let Json(settings) = body?;
+    bans::save_settings(&app.db, app.platform.as_ref(), &settings)
+        .await
+        .map_err(security_error)?;
+    Ok(Json(view(&app).await?))
+}
+
+async fn allow(
     Extract(app): Extract<AppState>,
     caller: Caller,
     body: Result<Json<Address>, JsonRejection>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Json<View>> {
     caller.person()?;
     let Json(body) = body?;
     bans::allow(&app.db, app.platform.as_ref(), &body.ip)
         .await
         .map_err(security_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(view(&app).await?))
+}
+
+async fn disallow(
+    Extract(app): Extract<AppState>,
+    caller: Caller,
+    Path(entry): Path<String>,
+) -> ApiResult<Json<View>> {
+    caller.person()?;
+    bans::disallow(&app.db, app.platform.as_ref(), &entry)
+        .await
+        .map_err(security_error)?;
+    Ok(Json(view(&app).await?))
 }
 
 #[derive(Deserialize)]
@@ -228,6 +260,7 @@ fn security_error(e: anyhow::Error) -> ApiError {
         Some(
             SecurityError::AlreadyEnabled
             | SecurityError::FirewallOff
+            | SecurityError::Fail2banOff
             | SecurityError::RuleExists
             | SecurityError::Protected,
         ) => ApiError::conflict(e.to_string()),

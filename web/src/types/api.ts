@@ -168,6 +168,10 @@ export interface App {
   routes: Route[];
   packages: string[];
   domains: Domain[];
+  /** The keys the ferrum.toml Ferrum read last stated; null until a file is first read. */
+  file_record: FileRecord | null;
+  /** The largest request body nginx passes on, as nginx writes it, such as `64m`. Set only by a following deploy's ferrum.toml. */
+  upload_limit: string;
   current_release_id: string | null;
   status: AppStatus;
   /** No deploy has ever gone live, so there is no unit to restart. */
@@ -175,6 +179,22 @@ export interface App {
   created_at: string;
   updated_at: string;
 }
+
+export interface FileRecord {
+  runtime?: Runtime;
+  version?: string;
+  install?: string;
+  build?: string;
+  migrate?: string;
+  start?: string;
+  upload_limit?: string;
+  processes?: boolean;
+  paths?: boolean;
+  packages?: boolean;
+  required_variables?: boolean;
+}
+
+export type FileKey = keyof FileRecord;
 
 /** A key the app has set, or one ferrum.toml names that nothing has set yet. */
 export interface EnvEntry {
@@ -279,6 +299,8 @@ export interface DatabaseSpec {
 
 /** What the repo's ferrum.toml says about the app's shape; `null` where the file is silent. */
 export interface Manifest {
+  runtime: Runtime | null;
+  version: string | null;
   processes: ProcessInput[];
   routes: RouteInput[];
   commands: Commands;
@@ -558,9 +580,28 @@ export interface NewFirewallRule {
   note: string;
 }
 
+export type BanWindow = "5m" | "10m" | "1h" | "1d";
+export type FirstBan = "10m" | "1h" | "1d" | "1w";
+
+export interface Fail2banSettings {
+  failures: number;
+  window: BanWindow;
+  first_ban: FirstBan;
+  repeat_offenders: boolean;
+}
+
+export interface Bans {
+  /** fail2ban is installed and running. */
+  on: boolean;
+  jails: string[];
+  banned: BannedIp[];
+  allowlist: string[];
+  settings: Fail2banSettings;
+}
+
 export interface Security {
   firewall: Firewall;
-  bans: { installed: boolean; jails: string[]; banned: BannedIp[]; allowlist: string[] };
+  bans: Bans;
   updates: { enabled: boolean };
   ssh: { port: number; password_auth: boolean; keys: KeyFingerprint[] };
   jobs: { firewall: JobStatus; fail2ban: JobStatus; updates: JobStatus };

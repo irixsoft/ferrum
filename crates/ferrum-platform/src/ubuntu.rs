@@ -23,12 +23,13 @@ pub const PG_PORT: u16 = 5432;
 pub const PGDG_KEY_URL: &str = "https://www.postgresql.org/media/keys/ACCC4CF8.asc";
 pub const REDIS_SERVER: &str = "/usr/bin/redis-server";
 pub const REDIS_DISTRO_UNIT: &str = "redis-server";
-pub const REDIS_KEY_URL: &str = "https://packages.redis.io/gpg";
+pub const REDIS_KEY_URL: &str = "https://packages.redis.io/keys/deb";
 pub const GIT: &str = "/usr/bin/git";
 pub const PG_USER: &str = "postgres";
 pub const NGINX_LOG_DIR: &str = "/var/log/nginx";
 pub const FAIL2BAN_UNIT: &str = "fail2ban";
 pub const FAIL2BAN_JAIL_LOCAL: &str = "/etc/fail2ban/jail.d/ferrum.local";
+pub const FAIL2BAN_PURGE_LOCAL: &str = "/etc/fail2ban/fail2ban.d/ferrum.local";
 pub const SSH_UNIT: &str = "ssh";
 /// Sorts before cloud-init's `50-cloud-init.conf`; sshd keeps the first value it reads.
 pub const SSHD_DROPIN: &str = "/etc/ssh/sshd_config.d/10-ferrum.conf";
@@ -69,7 +70,6 @@ const JOURNAL_FIELDS: &str = "MESSAGE,PRIORITY,__REALTIME_TIMESTAMP";
 const DEFAULT_PRIORITY: u8 = 6;
 const TAIL_BLOCK: usize = 64 * 1024;
 
-const ICU_BY_CODENAME: [(&str, &str); 2] = [("jammy", "libicu70"), ("noble", "libicu74")];
 const ICU_FALLBACK: &str = "libicu-dev";
 
 const USERDEL_MISSING: i32 = 6;
@@ -135,10 +135,8 @@ pub fn upsert_conf_line(existing: &str, key: &str, value: &str) -> String {
 
 /// Ubuntu names the ICU runtime by its major version, and .NET dies on start without it.
 pub fn icu_package(codename: &str) -> &'static str {
-    ICU_BY_CODENAME
-        .iter()
-        .find(|(name, _)| *name == codename)
-        .map(|(_, pkg)| *pkg)
+    crate::known_release(codename)
+        .map(|r| r.icu)
         .unwrap_or(ICU_FALLBACK)
 }
 
@@ -1605,6 +1603,10 @@ impl Platform for Ubuntu {
         exec::run(&["fail2ban-client", "set", jail, "unbanip", ip]).map(|_| ())
     }
 
+    fn fail2ban_check(&self) -> Result<(), PlatformError> {
+        exec::run(&["fail2ban-client", "-t"]).map(|_| ())
+    }
+
     fn sshd_effective(&self) -> Result<Sshd, PlatformError> {
         let _ = self.make_dirs(Path::new(RUN_SSHD), 0o755);
         let out = exec::run(&["sshd", "-T"])?;
@@ -1834,6 +1836,7 @@ mod tests {
 
     #[test]
     fn icu_follows_the_release_and_falls_back_to_the_dev_package() {
+        assert_eq!(icu_package("resolute"), "libicu78");
         assert_eq!(icu_package("noble"), "libicu74");
         assert_eq!(icu_package("jammy"), "libicu70");
         assert_eq!(icu_package("plucky"), "libicu-dev");

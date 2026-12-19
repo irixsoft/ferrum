@@ -540,6 +540,7 @@ async fn update(
 /// package dropped from the list is uninstalled unless another app lists it or the host had it.
 pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> ApiResult<App> {
     let current = find(app, slug).await?;
+    apps::refuse_locked(&current, &changes).map_err(|e| app_error(e.into()))?;
     let kind = changes.toolchain.unwrap_or(current.toolchain);
     let version = changes
         .runtime_version
@@ -663,7 +664,7 @@ pub(crate) async fn replace_env(
 
 fn app_error(e: anyhow::Error) -> ApiError {
     match e.downcast_ref::<AppError>() {
-        Some(AppError::SlugTaken(_)) => ApiError::conflict(e.to_string()),
+        Some(AppError::SlugTaken(_) | AppError::Locked { .. }) => ApiError::conflict(e.to_string()),
         Some(AppError::NotFound) | Some(AppError::DomainNotFound(_)) => {
             ApiError::not_found(e.to_string())
         }

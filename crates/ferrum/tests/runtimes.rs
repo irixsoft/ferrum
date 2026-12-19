@@ -43,20 +43,40 @@ async fn installing_a_runtime_streams_progress_and_ends_with_ready() {
     assert_eq!(listed.json["installed"][0]["version"], "22.11.0");
     assert!(listed.json["installed"][0]["size_bytes"].as_u64().unwrap() > 0);
     assert_eq!(listed.json["dotnet_channels"][0], "10.0");
+}
 
-    let again = h
+#[tokio::test]
+async fn installing_an_installed_version_says_so_and_downloads_nothing() {
+    let (h, cookie, downloads) = signed_in_with_downloads().await;
+    h.pretend_toolchain(RuntimeKind::Bun, "1.4.5").await;
+    let res = h
+        .post_with_cookie("/api/runtimes/bun/1.4.5", "", &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.text);
+    assert_eq!(res.json["error"], "Bun 1.4.5 is already installed.");
+    assert_eq!(downloads.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_recorded_version_whose_directory_is_gone_installs_again() {
+    let (h, cookie, downloads) = signed_in_with_downloads().await;
+    h.pretend_toolchain(RuntimeKind::Node, "22.11.0").await;
+    std::fs::remove_dir_all(h.toolchains.dir(RuntimeKind::Node, "22.11.0")).unwrap();
+    let res = h
         .post_with_cookie("/api/runtimes/node/22.11.0", "", &cookie)
         .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
     assert!(
-        again
-            .text
-            .trim_end()
-            .ends_with(r#"data: {"state":"ready"}"#)
+        res.text.trim_end().ends_with(r#"data: {"state":"ready"}"#),
+        "{}",
+        res.text
     );
-    assert_eq!(
-        downloads.hits(),
-        1,
-        "an installed toolchain is not fetched again"
+    assert_eq!(downloads.hits(), 1);
+    assert!(
+        h.toolchains
+            .dir(RuntimeKind::Node, "22.11.0")
+            .join("bin/node")
+            .exists()
     );
 }
 

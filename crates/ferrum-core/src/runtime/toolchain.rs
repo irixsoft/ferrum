@@ -5,10 +5,74 @@ use crate::time;
 use anyhow::{Context, bail};
 use ferrum_platform::Platform;
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use tokio::sync::OwnedMutexGuard;
 
 pub const RUNTIMES_DIR: &str = "/var/lib/ferrum/runtimes";
 const SCRIPT_NAME: &str = "install.sh";
+
+type Version = (RuntimeKind, String);
+
+static LOCKS: LazyLock<Mutex<HashMap<Version, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+static INSTALLING: LazyLock<Mutex<HashSet<Version>>> = LazyLock::new(Default::default);
+
+/// One lock per kind and version, held by an install from download until its record is written.
+pub async fn lock(kind: RuntimeKind, version: &str) -> OwnedMutexGuard<()> {
+    let lock = LOCKS
+        .lock()
+        .expect("toolchain locks")
+        .entry((kind, version.to_string()))
+        .or_default()
+        .clone();
+    lock.lock_owned().await
+}
+
+/// The versions an install is working on right now; holding `lock` alone does not count.
+pub fn installing() -> Vec<Version> {
+    INSTALLING
+        .lock()
+        .expect("toolchains installing")
+        .iter()
+        .cloned()
+        .collect()
+}
+
+pub async fn present(
+    state: &State,
+    store: &Store,
+    runtime: &dyn Runtime,
+    version: &str,
+) -> anyhow::Result<bool> {
+    Ok(find(state, runtime.kind(), version).await?.is_some()
+        && store
+            .dir(runtime.kind(), version)
+            .join(runtime.binary())
+            .exists())
+}
+
+struct Installing(Version);
+
+impl Installing {
+    fn start(kind: RuntimeKind, version: &str) -> Self {
+        let key = (kind, version.to_string());
+        INSTALLING
+            .lock()
+            .expect("toolchains installing")
+            .insert(key.clone());
+        Self(key)
+    }
+}
+
+impl Drop for Installing {
+    fn drop(&mut self) {
+        if let Ok(mut set) = INSTALLING.lock() {
+            set.remove(&self.0);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -184,8 +248,10 @@ pub async fn ensure(
     if !runtime.valid_version(version) {
         bail!("{version} is not a version {kind} can install");
     }
+    let _held = lock(kind, version).await;
+    let _installing = Installing::start(kind, version);
     let dir = store.dir(kind, version);
-    if find(state, kind, version).await?.is_some() && dir.join(runtime.binary()).exists() {
+    if present(state, store, runtime, version).await? {
         complete(platform, http, runtime, &dir, mirrors, &mut progress).await?;
         progress(Progress::Ready);
         return Ok(dir);
@@ -740,6 +806,76 @@ mod tests {
         link(&platform, &Linked, &installed_at).unwrap();
         assert_eq!(platform.calls_matching("symlink_swap").len(), 1);
         assert_eq!(Bun.links(), &[("node", "bun"), ("bunx", "bun")]);
+    }
+
+    #[tokio::test]
+    async fn two_installs_of_one_version_started_together_download_once_into_one_directory() {
+        let downloads = stub_downloads().await;
+        let (dir, state) = state().await;
+        let store = Store::at(dir.path().join("runtimes"));
+        let platform = FakePlatform::new();
+        let http = crate::http::client();
+        let mirrors = downloads.mirrors();
+        let install = || {
+            ensure(
+                &state,
+                &platform,
+                &http,
+                &store,
+                &Linked,
+                "1.4.5",
+                target(),
+                &mirrors,
+                |_| {},
+            )
+        };
+
+        let (first, second) = tokio::join!(install(), install());
+
+        assert_eq!(first.unwrap(), second.unwrap());
+        assert_eq!(downloads.hits(), 1);
+        let dirs: Vec<_> = std::fs::read_dir(dir.path().join("runtimes/bun"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(dirs, ["1.4.5"]);
+        let listed = installed(&state).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            (listed[0].kind, listed[0].version.as_str()),
+            (RuntimeKind::Bun, "1.4.5")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_is_installing_only_while_an_install_holds_its_lock() {
+        let downloads = stub_downloads().await;
+        let (dir, state) = state().await;
+        let store = Store::at(dir.path().join("runtimes"));
+        let this = (RuntimeKind::Bun, "7.0.1".to_string());
+        let mut seen = Vec::new();
+
+        ensure(
+            &state,
+            &FakePlatform::new(),
+            &crate::http::client(),
+            &store,
+            &Linked,
+            "7.0.1",
+            target(),
+            &downloads.mirrors(),
+            |_| seen.push(installing().contains(&this)),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !seen.is_empty() && seen.iter().all(|listed| *listed),
+            "{seen:?}"
+        );
+        assert!(!installing().contains(&this));
+        let _held = lock(RuntimeKind::Bun, "7.0.1").await;
+        assert!(!installing().contains(&this));
     }
 
     #[tokio::test]

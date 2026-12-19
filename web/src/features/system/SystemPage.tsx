@@ -1,30 +1,18 @@
 import { useState } from "react";
-import { ShieldOff } from "lucide-react";
-import {
-  ApiError,
-  useAllowlist,
-  useEnableFail2ban,
-  useEnableUpdates,
-  useHost,
-  useMetrics,
-  useRuntimes,
-  useSecurity,
-  useUnban,
-} from "@/lib/api";
+import { ApiError, useEnableUpdates, useHost, useMetrics, useSecurity } from "@/lib/api";
 import type { JobStatus, Security } from "@/types/api";
 import { PageTitle } from "@/components/PageTitle";
 import { EnableButton, enableFailure } from "@/components/EnableButton";
 import { ChartKey, MetricChart, type Band } from "@/components/MetricChart";
-import { RuntimeMark } from "@/components/RuntimeMark";
-import { Card, CardBody, CardFoot, CardHeader } from "@/components/ui/Card";
-import { Button } from "@/components/ui/Button";
+import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
-import { Code } from "@/components/ui/Code";
 import { Meter } from "@/components/ui/Meter";
 import { Segmented } from "@/components/ui/Segmented";
-import { ago, bytes, pct, uptime } from "@/lib/utils";
+import { pct, uptime } from "@/lib/utils";
 import { useRange } from "@/lib/range";
+import { BansCard } from "./BansCard";
 import { FirewallCard } from "./FirewallCard";
+import { RuntimesCard } from "./RuntimesCard";
 import { SshCard } from "./SshCard";
 
 const BANDS: Record<"cpu" | "memory", Band[]> = {
@@ -104,7 +92,7 @@ export function SystemPage() {
             </div>
 
             <div className="lg:col-span-7 min-w-0">
-              <Bans bans={security.bans} job={security.jobs.fail2ban} />
+              <BansCard bans={security.bans} job={security.jobs.fail2ban} />
             </div>
 
             <div className="lg:col-span-5 min-w-0">
@@ -127,52 +115,10 @@ export function SystemPage() {
         ) : null}
 
         <div className="lg:col-span-12 min-w-0">
-          <Runtimes />
+          <RuntimesCard />
         </div>
       </div>
     </>
-  );
-}
-
-function Runtimes() {
-  const { data } = useRuntimes();
-  if (!data) return null;
-
-  return (
-    <Card>
-      <CardHeader title="Runtimes" hint="Toolchains installed for your apps, one directory per version" />
-      <CardBody className="pb-3">
-        {data.installed.length === 0 ? (
-          <p className="text-[13px] text-ink-3">None yet. The first app that needs one installs it.</p>
-        ) : (
-          <ul>
-            {data.installed.map((t) => (
-              <li key={`${t.kind}-${t.version}`} className="py-3 border-b border-line last:border-0 min-w-0">
-                <div className="flex items-center gap-x-3 gap-y-1 flex-wrap">
-                  <RuntimeMark runtime={t.kind} version={t.version} />
-                  <span className="text-[12.5px] text-ink-3">
-                    {t.used_by.length ? `used by ${t.used_by.join(", ")}` : "not used"}
-                  </span>
-                  <span className="ml-auto text-[12.5px] text-ink-4 tnum">{bytes(t.size_bytes)}</span>
-                </div>
-                <div className="flex items-center gap-2 mt-2">
-                  <Code className="flex-1 min-w-0 break-all">{t.path}</Code>
-                  <Button size="sm" variant="ghost" onClick={() => navigator.clipboard?.writeText(t.path)}>
-                    Copy
-                  </Button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </CardBody>
-      <CardFoot>
-        <span>
-          Toolchains are private to Ferrum and are never on the system PATH. Run one over SSH with its
-          full path.
-        </span>
-      </CardFoot>
-    </Card>
   );
 }
 
@@ -185,105 +131,6 @@ function Gauge({ label, value, detail }: { label: string; value: number; detail:
       </div>
       <Meter value={value} tone={value > 85 ? "fail" : value > 70 ? "run" : "neutral"} />
     </div>
-  );
-}
-
-function Bans({ bans, job }: { bans: Security["bans"]; job: JobStatus }) {
-  const enable = useEnableFail2ban();
-  const unban = useUnban();
-  const allow = useAllowlist();
-  const [ip, setIp] = useState("");
-  const [adding, setAdding] = useState(false);
-
-  const submit = async () => {
-    if (!ip.trim()) return;
-    await allow.mutateAsync(ip.trim());
-    setIp("");
-    setAdding(false);
-  };
-
-  return (
-    <Card className="h-full">
-      <CardHeader
-        title="Banned addresses"
-        hint={
-          bans.installed
-            ? `${bans.banned.length} currently banned across ${bans.jails.length} jails`
-            : "fail2ban is not enabled"
-        }
-        action={
-          bans.installed ? (
-            <Button size="sm" variant="ghost" onClick={() => setAdding(true)}>
-              Allowlist an IP
-            </Button>
-          ) : (
-            <EnableButton label="Enable fail2ban" job={job} mutation={enable} />
-          )
-        }
-      />
-      <CardBody className="pb-3">
-        {adding ? (
-          <div className="flex gap-2 mb-3">
-            <input
-              autoFocus
-              value={ip}
-              onChange={(e) => setIp(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && submit()}
-              placeholder="203.0.113.9"
-              className="flex-1 h-9 px-3 bg-inset border border-line-strong rounded-control font-mono text-sm text-ink placeholder:text-ink-4"
-            />
-            <Button variant="primary" onClick={submit} disabled={allow.isPending}>
-              Never ban
-            </Button>
-            <Button variant="ghost" onClick={() => setAdding(false)}>
-              Cancel
-            </Button>
-          </div>
-        ) : null}
-        {allow.error ? <p className="text-[12.5px] text-fail mb-3">{message(allow.error)}</p> : null}
-        {failure(job, enable) ? <p className="text-[12.5px] text-fail mb-3">{failure(job, enable)}</p> : null}
-        {!bans.installed ? (
-          <p className="text-[13px] text-ink-2 leading-relaxed">
-            Jails for sshd and the three nginx patterns, banning for an hour after five failures in
-            ten minutes.
-          </p>
-        ) : bans.banned.length === 0 ? (
-          <p className="text-[13px] text-ink-4">Nothing is banned right now.</p>
-        ) : (
-          <ul>
-            {bans.banned.map((b) => (
-              <li
-                key={`${b.jail}-${b.ip}`}
-                className="flex items-center gap-x-3 gap-y-1 flex-wrap py-2.5 border-b border-line last:border-0"
-              >
-                <span className="font-mono text-[13px] text-ink">{b.ip}</span>
-                <Badge>{b.jail}</Badge>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="ml-auto order-last sm:order-none"
-                  disabled={unban.isPending}
-                  onClick={() => unban.mutate(b.ip)}
-                >
-                  <ShieldOff size={13} />
-                  Unban
-                </Button>
-                {b.banned_at ? (
-                  <span className="text-[12.5px] text-ink-4 basis-full sm:basis-auto sm:order-none">
-                    banned {ago(b.banned_at)}
-                  </span>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        )}
-        {bans.allowlist.length ? (
-          <p className="text-[12.5px] text-ink-4 mt-3">
-            Never banned: {bans.allowlist.map((a) => <Code key={a} className="mr-1">{a}</Code>)}
-          </p>
-        ) : null}
-      </CardBody>
-    </Card>
   );
 }
 

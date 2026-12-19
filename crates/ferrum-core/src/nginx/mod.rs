@@ -117,6 +117,16 @@ mod tests {
     }
 
     #[test]
+    fn install_uses_the_resolute_nginx_suite_on_ubuntu_2604() {
+        let p = FakePlatform::new();
+        install(&p, "resolute").unwrap();
+        assert!(p.calls().contains(
+            &"add_apt_repo nginx https://nginx.org/keys/nginx_signing.key https://nginx.org/packages/ubuntu resolute nginx"
+                .to_string()
+        ));
+    }
+
+    #[test]
     fn install_serves_challenges_before_nginx_starts() {
         let p = FakePlatform::new();
         install(&p, "noble").unwrap();

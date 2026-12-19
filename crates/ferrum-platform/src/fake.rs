@@ -1047,6 +1047,10 @@ impl Platform for FakePlatform {
         Ok(())
     }
 
+    fn fail2ban_check(&self) -> Result<(), PlatformError> {
+        self.record("fail2ban_check".into())
+    }
+
     fn sshd_effective(&self) -> Result<Sshd, PlatformError> {
         self.record("sshd_effective".into())?;
         Ok(self.inner.lock().unwrap().sshd)

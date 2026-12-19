@@ -114,6 +114,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn install_uses_the_resolute_pgdg_suite_and_postgres_18_on_ubuntu_2604() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        let major = ensure_installed(&state, &p, "resolute").await.unwrap();
+        assert_eq!(major, 18);
+        let calls = p.calls();
+        assert!(calls.contains(
+            &"add_apt_repo pgdg https://www.postgresql.org/media/keys/ACCC4CF8.asc https://apt.postgresql.org/pub/repos/apt resolute-pgdg main"
+                .to_string()
+        ));
+        assert!(
+            calls.contains(&"install_packages postgresql-18 postgresql-18-pgvector".to_string())
+        );
+    }
+
+    #[tokio::test]
     async fn a_second_call_reuses_the_pinned_major_and_touches_no_repo() {
         let (_d, state) = state().await;
         let p = FakePlatform::new();

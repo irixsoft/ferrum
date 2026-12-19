@@ -9,7 +9,7 @@ pub mod unit;
 pub mod vhost;
 
 use crate::detect;
-use crate::manifest::{self, FileKey, FileRecord, Manifest};
+use crate::manifest::{self, DEFAULT_UPLOAD_LIMIT, FileKey, FileRecord, Manifest};
 use crate::runtime::{self, Commands, RuntimeKind};
 use crate::state::State;
 use crate::time;
@@ -38,6 +38,10 @@ pub enum AppError {
     NoProcess,
     #[error("The application has no domain {0}.")]
     DomainNotFound(String),
+    #[error(
+        "ferrum.toml sets the {field} for this app. Change it in the repo, or turn off Follow the repo's file."
+    )]
+    Locked { field: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -94,6 +98,9 @@ pub struct App {
     pub follow_repo_file: bool,
     /// `None` until Ferrum first reads the app's ferrum.toml.
     pub file_record: Option<FileRecord>,
+    /// The largest request body nginx passes on, as nginx writes it: `64m` until a following
+    /// deploy's file says otherwise.
+    pub upload_limit: String,
     pub processes: Vec<Process>,
     pub routes: Vec<Route>,
     pub packages: Vec<String>,
@@ -220,6 +227,8 @@ pub struct AppChanges {
     /// Written only by Ferrum, with the configuration read from the file.
     #[serde(skip)]
     pub file_record: Option<Option<FileRecord>>,
+    #[serde(skip)]
+    pub upload_limit: Option<String>,
 }
 
 pub fn valid_slug(slug: &str) -> bool {
@@ -255,6 +264,134 @@ fn valid_repository(full_name: &str) -> bool {
 
 fn invalid(message: impl Into<String>) -> AppError {
     AppError::Invalid(message.into())
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ProcessShape<'a> {
+    name: &'a str,
+    start: Option<&'a str>,
+    dir: &'a str,
+    port: bool,
+    health: Option<&'a str>,
+    static_dir: Option<&'a str>,
+}
+
+fn processes_changed(current: &[Process], incoming: &[NewProcess]) -> bool {
+    let mut a: Vec<ProcessShape<'_>> = current
+        .iter()
+        .map(|p| ProcessShape {
+            name: p.name.trim(),
+            start: p.start().map(str::trim),
+            dir: p.dir.trim(),
+            port: p.port.is_some(),
+            health: p.health_path.as_deref().map(str::trim),
+            static_dir: p.static_dir().map(str::trim),
+        })
+        .collect();
+    let mut b: Vec<ProcessShape<'_>> = incoming
+        .iter()
+        .map(|p| ProcessShape {
+            name: p.name.trim(),
+            start: p.start.as_deref().map(str::trim),
+            dir: p.dir.trim(),
+            port: p.port,
+            health: p.health.as_deref().map(str::trim),
+            static_dir: p.static_dir.as_deref().map(str::trim),
+        })
+        .collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    a != b
+}
+
+fn routes_changed(current: &[Route], incoming: &[NewRoute]) -> bool {
+    let mut a: Vec<(&str, &str, bool)> = current
+        .iter()
+        .map(|r| (r.path.as_str(), r.process.as_str(), r.websocket))
+        .collect();
+    let mut b: Vec<(&str, &str, bool)> = incoming
+        .iter()
+        .map(|r| (r.path.as_str(), r.process.as_str(), r.websocket))
+        .collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    a != b
+}
+
+fn packages_added(current: &[String], incoming: &[String]) -> bool {
+    incoming.iter().any(|p| !current.contains(p))
+}
+
+fn command_changed(current: &Option<String>, incoming: &Option<String>) -> bool {
+    current.as_deref().map(str::trim) != incoming.as_deref().map(str::trim)
+}
+
+pub fn refuse_locked(app: &App, changes: &AppChanges) -> Result<(), AppError> {
+    if changes.follow_repo_file == Some(false) {
+        return Ok(());
+    }
+    if app.locked(FileKey::Runtime)
+        && (changes.runtime.is_some_and(|r| r != app.runtime)
+            || changes.toolchain.is_some_and(|t| t != app.toolchain))
+    {
+        return Err(AppError::Locked { field: "runtime" });
+    }
+    if app.locked(FileKey::Version)
+        && changes
+            .runtime_version
+            .as_deref()
+            .is_some_and(|v| v != app.runtime_version)
+    {
+        return Err(AppError::Locked { field: "version" });
+    }
+    if let Some(commands) = &changes.commands {
+        if app.locked(FileKey::Install) && command_changed(&app.commands.install, &commands.install)
+        {
+            return Err(AppError::Locked { field: "install" });
+        }
+        if app.locked(FileKey::Build) && command_changed(&app.commands.build, &commands.build) {
+            return Err(AppError::Locked { field: "build" });
+        }
+        if app.locked(FileKey::Migrate) && command_changed(&app.commands.migrate, &commands.migrate)
+        {
+            return Err(AppError::Locked { field: "migrate" });
+        }
+    }
+    if let Some(processes) = &changes.processes {
+        if app.locked(FileKey::Processes) {
+            if processes_changed(&app.processes, processes) {
+                return Err(AppError::Locked { field: "processes" });
+            }
+        } else if app.locked(FileKey::Start) {
+            let current = app.process(WEB).and_then(Process::start).map(str::trim);
+            let next = processes
+                .iter()
+                .find(|p| p.name.trim() == WEB)
+                .filter(|p| !p.is_folder())
+                .and_then(|p| p.start.as_deref())
+                .map(str::trim);
+            if next != current {
+                return Err(AppError::Locked { field: "start" });
+            }
+        }
+    }
+    if app.locked(FileKey::Paths)
+        && changes
+            .routes
+            .as_deref()
+            .is_some_and(|r| routes_changed(&app.routes, r))
+    {
+        return Err(AppError::Locked { field: "processes" });
+    }
+    if app.locked(FileKey::Packages)
+        && changes
+            .packages
+            .as_deref()
+            .is_some_and(|p| packages_added(&app.packages, p))
+    {
+        return Err(AppError::Locked { field: "packages" });
+    }
+    Ok(())
 }
 
 /// Returns the settled domain rows, so a caller that goes on to write does not settle twice.
@@ -455,6 +592,7 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
         Some(record) => record_json(record.as_ref())?,
         None => record_json(current.file_record.as_ref())?,
     };
+    let upload_limit = changes.upload_limit.unwrap_or(current.upload_limit);
     let merged = NewApp {
         slug: current.slug.clone(),
         name: changes.name.unwrap_or(current.name),
@@ -493,7 +631,8 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
         "UPDATE apps SET name = ?, git_ref = ?, root = ?, runtime = ?, toolchain = ?,
                          runtime_version = ?, install_cmd = ?, build_cmd = ?, migrate_cmd = ?,
                          startup_budget_secs = ?, cpu_percent = ?, pause_for_migrations = ?,
-                         follow_repo_file = ?, file_record = ?, updated_at = datetime('now')
+                         follow_repo_file = ?, file_record = ?, upload_limit = ?,
+                         updated_at = datetime('now')
          WHERE id = ?",
         merged.name,
         merged.git_ref,
@@ -509,6 +648,7 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
         merged.pause_for_migrations,
         merged.follow_repo_file,
         record,
+        upload_limit,
         current.id,
     )
     .execute(&mut *tx)
@@ -624,6 +764,11 @@ pub async fn apply_manifest(
             routes,
             packages,
             file_record: Some(Some(manifest.record.clone())),
+            upload_limit: Some(
+                manifest
+                    .upload_limit
+                    .map_or_else(|| DEFAULT_UPLOAD_LIMIT.to_string(), |l| l.nginx()),
+            ),
             ..AppChanges::default()
         },
     )
@@ -745,7 +890,8 @@ pub async fn list(state: &State) -> anyhow::Result<Vec<App>> {
                   runtime_version AS "runtime_version!", install_cmd, build_cmd, migrate_cmd,
                   startup_budget_secs AS "startup_budget_secs!", cpu_percent AS "cpu_percent!",
                   pause_for_migrations AS "pause_for_migrations!: bool",
-                  follow_repo_file AS "follow_repo_file!: bool", file_record, current_release_id,
+                  follow_repo_file AS "follow_repo_file!: bool", file_record,
+                  upload_limit AS "upload_limit!", current_release_id,
                   created_at AS "created_at!", updated_at AS "updated_at!"
            FROM apps ORDER BY name, slug"#
     )
@@ -783,6 +929,7 @@ pub async fn list(state: &State) -> anyhow::Result<Vec<App>> {
             pause_for_migrations: r.pause_for_migrations,
             follow_repo_file: r.follow_repo_file,
             file_record,
+            upload_limit: r.upload_limit,
             processes,
             routes,
             packages,
@@ -973,6 +1120,7 @@ pub(crate) mod tests {
             pause_for_migrations: true,
             follow_repo_file: false,
             file_record: None,
+            upload_limit: DEFAULT_UPLOAD_LIMIT.into(),
             processes: vec![process(WEB, 20000)],
             routes: vec![route("/", WEB, false)],
             packages: Vec::new(),
@@ -1679,5 +1827,372 @@ pub(crate) mod tests {
             "{}",
             notices[0].sentence
         );
+    }
+
+    fn following_app(record: FileRecord) -> App {
+        let mut a = app("kampusone");
+        a.runtime = RuntimeKind::Bun;
+        a.toolchain = RuntimeKind::Bun;
+        a.runtime_version = "1.4.5".into();
+        a.follow_repo_file = true;
+        a.file_record = Some(record);
+        a
+    }
+
+    #[test]
+    fn a_changed_locked_version_is_refused_with_the_lock_sentence() {
+        let a = following_app(FileRecord {
+            version: Some("1.4.5".into()),
+            ..FileRecord::default()
+        });
+        let err = refuse_locked(
+            &a,
+            &AppChanges {
+                runtime_version: Some("1.4.4".into()),
+                ..AppChanges::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::Locked { field: "version" }));
+        assert_eq!(
+            err.to_string(),
+            "ferrum.toml sets the version for this app. Change it in the repo, or turn off Follow the repo's file."
+        );
+    }
+
+    #[test]
+    fn a_locked_field_sent_with_its_current_value_is_accepted() {
+        let a = following_app(FileRecord {
+            version: Some("1.4.5".into()),
+            ..FileRecord::default()
+        });
+        assert!(
+            refuse_locked(
+                &a,
+                &AppChanges {
+                    runtime_version: Some("1.4.5".into()),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn turning_follow_off_in_the_same_request_allows_changing_locked_fields() {
+        let a = following_app(FileRecord {
+            version: Some("1.4.5".into()),
+            ..FileRecord::default()
+        });
+        assert!(
+            refuse_locked(
+                &a,
+                &AppChanges {
+                    runtime_version: Some("1.4.4".into()),
+                    follow_repo_file: Some(false),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn only_fields_the_record_states_are_locked() {
+        let runtime_only = following_app(FileRecord {
+            runtime: Some(RuntimeKind::Bun),
+            ..FileRecord::default()
+        });
+        let mut changed_build = runtime_only.commands.clone();
+        changed_build.build = Some("bun run compile".into());
+        assert!(
+            refuse_locked(
+                &runtime_only,
+                &AppChanges {
+                    commands: Some(changed_build.clone()),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            refuse_locked(
+                &runtime_only,
+                &AppChanges {
+                    runtime: Some(RuntimeKind::Node),
+                    ..AppChanges::default()
+                },
+            ),
+            Err(AppError::Locked { field: "runtime" })
+        ));
+        assert!(matches!(
+            refuse_locked(
+                &runtime_only,
+                &AppChanges {
+                    toolchain: Some(RuntimeKind::Node),
+                    ..AppChanges::default()
+                },
+            ),
+            Err(AppError::Locked { field: "runtime" })
+        ));
+
+        let build_locked = following_app(FileRecord {
+            build: Some("bun run build".into()),
+            ..FileRecord::default()
+        });
+        let err = refuse_locked(
+            &build_locked,
+            &AppChanges {
+                commands: Some(changed_build),
+                ..AppChanges::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::Locked { field: "build" }));
+        assert_eq!(
+            err.to_string(),
+            "ferrum.toml sets the build for this app. Change it in the repo, or turn off Follow the repo's file."
+        );
+
+        let install_locked = following_app(FileRecord {
+            install: Some("bun install".into()),
+            ..FileRecord::default()
+        });
+        let mut changed_install = install_locked.commands.clone();
+        changed_install.install = Some("npm ci".into());
+        assert!(matches!(
+            refuse_locked(
+                &install_locked,
+                &AppChanges {
+                    commands: Some(changed_install),
+                    ..AppChanges::default()
+                },
+            ),
+            Err(AppError::Locked { field: "install" })
+        ));
+
+        let migrate_locked = following_app(FileRecord {
+            migrate: Some("bun run migrate".into()),
+            ..FileRecord::default()
+        });
+        let mut changed_migrate = migrate_locked.commands.clone();
+        changed_migrate.migrate = Some("bun run db:push".into());
+        assert!(matches!(
+            refuse_locked(
+                &migrate_locked,
+                &AppChanges {
+                    commands: Some(changed_migrate),
+                    ..AppChanges::default()
+                },
+            ),
+            Err(AppError::Locked { field: "migrate" })
+        ));
+    }
+
+    #[test]
+    fn a_locked_path_names_processes_and_a_top_level_start_names_start() {
+        let paths_locked = following_app(FileRecord {
+            paths: true,
+            ..FileRecord::default()
+        });
+        assert!(
+            refuse_locked(
+                &paths_locked,
+                &AppChanges {
+                    routes: Some(vec![NewRoute::main()]),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+        let err = refuse_locked(
+            &paths_locked,
+            &AppChanges {
+                routes: Some(vec![
+                    NewRoute::main(),
+                    NewRoute {
+                        path: "/api".into(),
+                        process: WEB.into(),
+                        websocket: false,
+                    },
+                ]),
+                ..AppChanges::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::Locked { field: "processes" }));
+        assert_eq!(
+            err.to_string(),
+            "ferrum.toml sets the processes for this app. Change it in the repo, or turn off Follow the repo's file."
+        );
+
+        let start_locked = following_app(FileRecord {
+            start: Some("bun run start".into()),
+            ..FileRecord::default()
+        });
+        let mut same_start = NewProcess::from(&start_locked.processes[0]);
+        same_start.dir = "apps/web".into();
+        same_start.memory_mb = Some(1024);
+        assert!(
+            refuse_locked(
+                &start_locked,
+                &AppChanges {
+                    processes: Some(vec![same_start, NewProcess::worker("jobs", "bun run jobs")]),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+
+        let mut changed_start = NewProcess::from(&start_locked.processes[0]);
+        changed_start.start = Some("bun run serve".into());
+        let err = refuse_locked(
+            &start_locked,
+            &AppChanges {
+                processes: Some(vec![changed_start]),
+                ..AppChanges::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::Locked { field: "start" }));
+        assert_eq!(
+            err.to_string(),
+            "ferrum.toml sets the start for this app. Change it in the repo, or turn off Follow the repo's file."
+        );
+    }
+
+    #[test]
+    fn changing_only_a_process_memory_limit_passes_when_processes_are_locked() {
+        let a = following_app(FileRecord {
+            processes: true,
+            ..FileRecord::default()
+        });
+        let mut resized = NewProcess::from(&a.processes[0]);
+        resized.memory_mb = Some(1024);
+        assert!(
+            refuse_locked(
+                &a,
+                &AppChanges {
+                    processes: Some(vec![resized]),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+
+        let mut edited = NewProcess::from(&a.processes[0]);
+        edited.dir = "apps/web".into();
+        let err = refuse_locked(
+            &a,
+            &AppChanges {
+                processes: Some(vec![edited]),
+                ..AppChanges::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::Locked { field: "processes" }));
+    }
+
+    #[test]
+    fn every_change_passes_when_follow_is_off() {
+        let mut a = following_app(FileRecord {
+            runtime: Some(RuntimeKind::Bun),
+            version: Some("1.4.5".into()),
+            install: Some("bun install".into()),
+            build: Some("bun run build".into()),
+            migrate: Some("bun run migrate".into()),
+            start: Some("bun run start".into()),
+            processes: true,
+            paths: true,
+            packages: true,
+            required_variables: true,
+            upload_limit: Some("600m".into()),
+        });
+        a.follow_repo_file = false;
+        assert!(
+            refuse_locked(
+                &a,
+                &AppChanges {
+                    runtime: Some(RuntimeKind::Node),
+                    toolchain: Some(RuntimeKind::Node),
+                    runtime_version: Some("22.11.0".into()),
+                    commands: Some(Commands {
+                        install: Some("npm ci".into()),
+                        build: Some("npm run build".into()),
+                        migrate: Some("npm run migrate".into()),
+                    }),
+                    processes: Some(vec![NewProcess::web("node server.js", Some("/health"))]),
+                    routes: Some(vec![NewRoute {
+                        path: "/app".into(),
+                        process: WEB.into(),
+                        websocket: true,
+                    }]),
+                    packages: Some(vec!["ffmpeg".into()]),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_locked_command_written_over_several_lines_is_unchanged_when_sent_back_trimmed() {
+        let mut a = following_app(FileRecord {
+            build: Some("bun install &&\nbun run build\n".into()),
+            processes: true,
+            ..FileRecord::default()
+        });
+        a.commands.build = Some("bun install &&\nbun run build\n".into());
+        a.processes[0].kind = ProcessKind::Command {
+            start: "bun run start\n".into(),
+        };
+        let mut sent = NewProcess::from(&a.processes[0]);
+        sent.start = Some("bun run start".into());
+        let mut commands = a.commands.clone();
+        commands.build = Some("bun install &&\nbun run build".into());
+        assert!(
+            refuse_locked(
+                &a,
+                &AppChanges {
+                    commands: Some(commands),
+                    processes: Some(vec![sent]),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_locked_package_list_can_lose_a_package_but_not_gain_one() {
+        let mut a = following_app(FileRecord {
+            packages: true,
+            ..FileRecord::default()
+        });
+        a.packages = vec!["ffmpeg".into(), "imagemagick".into()];
+        assert!(
+            refuse_locked(
+                &a,
+                &AppChanges {
+                    packages: Some(vec!["ffmpeg".into()]),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            refuse_locked(
+                &a,
+                &AppChanges {
+                    packages: Some(vec![
+                        "ffmpeg".into(),
+                        "imagemagick".into(),
+                        "poppler-utils".into()
+                    ]),
+                    ..AppChanges::default()
+                },
+            ),
+            Err(AppError::Locked { field: "packages" })
+        ));
     }
 }

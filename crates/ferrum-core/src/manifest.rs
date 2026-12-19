@@ -26,6 +26,96 @@ pub struct FerrumToml {
     pub database: Option<DatabaseSpec>,
     pub redis: Option<RedisSpec>,
     pub env: Option<EnvSpec>,
+    pub upload_limit: Option<UploadLimit>,
+}
+
+pub const DEFAULT_UPLOAD_LIMIT: &str = "64m";
+
+const BAD_UPLOAD_LIMIT: &str =
+    "upload_limit must be a size such as 600M or 2G, between 1M and 10G.";
+
+/// The largest request body an app accepts, from 1M to 10G.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadLimit {
+    amount: u64,
+    unit: SizeUnit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeUnit {
+    K,
+    M,
+    G,
+}
+
+impl SizeUnit {
+    fn kilobytes(self) -> u64 {
+        match self {
+            Self::K => 1,
+            Self::M => 1024,
+            Self::G => 1024 * 1024,
+        }
+    }
+}
+
+impl UploadLimit {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let bad = || BAD_UPLOAD_LIMIT.to_string();
+        let (digits, unit) = match text.char_indices().last() {
+            Some((at, unit)) => (&text[..at], unit),
+            None => return Err(bad()),
+        };
+        let unit = match unit.to_ascii_lowercase() {
+            'k' => SizeUnit::K,
+            'm' => SizeUnit::M,
+            'g' => SizeUnit::G,
+            _ => return Err(bad()),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let amount: u64 = digits.parse().map_err(|_| bad())?;
+        let kilobytes = amount.checked_mul(unit.kilobytes()).ok_or_else(bad)?;
+        if !(SizeUnit::M.kilobytes()..=10 * SizeUnit::G.kilobytes()).contains(&kilobytes) {
+            return Err(bad());
+        }
+        Ok(Self { amount, unit })
+    }
+
+    pub fn nginx(&self) -> String {
+        let unit = match self.unit {
+            SizeUnit::K => 'k',
+            SizeUnit::M => 'm',
+            SizeUnit::G => 'g',
+        };
+        format!("{}{unit}", self.amount)
+    }
+
+    pub fn display(&self) -> String {
+        let unit = match self.unit {
+            SizeUnit::K => "KB",
+            SizeUnit::M => "MB",
+            SizeUnit::G => "GB",
+        };
+        format!("{} {unit}", self.amount)
+    }
+}
+
+impl Serialize for UploadLimit {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.nginx())
+    }
+}
+
+impl<'de> Deserialize<'de> for UploadLimit {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = toml::Value::deserialize(d)?;
+        value
+            .as_str()
+            .ok_or_else(|| BAD_UPLOAD_LIMIT.to_string())
+            .and_then(Self::parse)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -92,6 +182,8 @@ pub struct Manifest {
     pub database: Option<DatabaseSpec>,
     pub redis: Option<RedisSpec>,
     pub env: Option<Vec<EnvRequirement>>,
+    #[serde(skip)]
+    pub upload_limit: Option<UploadLimit>,
     #[serde(skip)]
     pub record: FileRecord,
 }
@@ -177,7 +269,7 @@ impl FileRecord {
             paths: t.processes.values().any(|p| p.path.is_some()),
             packages: t.packages.is_some(),
             required_variables: t.env.is_some(),
-            upload_limit: None,
+            upload_limit: t.upload_limit.map(|l| l.nginx()),
         }
     }
 
@@ -252,6 +344,7 @@ pub fn from_toml(t: &FerrumToml) -> Result<Manifest, String> {
         database: t.database.clone(),
         redis: t.redis.clone(),
         env,
+        upload_limit: t.upload_limit,
         record: FileRecord::of(t),
     })
 }
@@ -651,6 +744,58 @@ optional = true
         assert_eq!(r.start.as_deref(), Some("bun run src/main.ts"));
         assert!(!r.states(FileKey::Processes));
         assert!(!r.states(FileKey::Paths));
+    }
+
+    fn upload_limit(value: &str) -> Result<Manifest, String> {
+        parse_toml(&format!("upload_limit = {value}\n")).and_then(|t| from_toml(&t))
+    }
+
+    #[test]
+    fn an_upload_limit_from_1m_to_10g_in_either_case_is_accepted_and_kept_lower_case() {
+        for (written, nginx) in [
+            ("1M", "1m"),
+            ("1024k", "1024k"),
+            ("600M", "600m"),
+            ("600m", "600m"),
+            ("10G", "10g"),
+            ("10240M", "10240m"),
+        ] {
+            let m = upload_limit(&format!("\"{written}\"")).unwrap();
+            assert_eq!(m.upload_limit.unwrap().nginx(), nginx, "{written}");
+            assert_eq!(m.record.upload_limit.as_deref(), Some(nginx), "{written}");
+        }
+        let silent = from_toml(&parse_toml("").unwrap()).unwrap();
+        assert!(silent.upload_limit.is_none());
+        assert!(!silent.record.states(FileKey::UploadLimit));
+    }
+
+    #[test]
+    fn an_upload_limit_outside_the_range_or_not_a_whole_size_is_refused() {
+        for bad in [
+            "\"1023K\"",
+            "\"10241M\"",
+            "\"11G\"",
+            "\"0\"",
+            "\"0M\"",
+            "\"600\"",
+            "\"600MB\"",
+            "\"1.5G\"",
+            "\"-1M\"",
+            "600",
+        ] {
+            assert_eq!(
+                upload_limit(bad).unwrap_err(),
+                "upload_limit must be a size such as 600M or 2G, between 1M and 10G.",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_upload_limit_is_shown_with_its_unit_spelled_out() {
+        for (stored, shown) in [("600m", "600 MB"), ("2g", "2 GB"), ("2048k", "2048 KB")] {
+            assert_eq!(UploadLimit::parse(stored).unwrap().display(), shown);
+        }
     }
 
     #[test]
