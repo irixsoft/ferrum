@@ -165,9 +165,11 @@ pub fn valid_name(name: &str) -> bool {
 pub fn valid_dir(dir: &str) -> bool {
     !dir.starts_with('/')
         && !dir.split('/').any(|part| part == "..")
-        && !dir
-            .chars()
-            .any(|c| c.is_whitespace() || c == '\'' || c == '\\')
+        && !dir.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '\'' | '"' | '\\' | ';' | '{' | '}' | '$' | '%' | '#')
+        })
 }
 
 pub fn validate(p: &NewProcess) -> Result<(), String> {
@@ -389,7 +391,21 @@ mod tests {
         for dir in ["", "apps/web", ".medusa/server"] {
             assert!(valid_dir(dir), "{dir}");
         }
-        for dir in ["/etc", "../x", "apps/../..", "a b", "it's"] {
+        for dir in [
+            "/etc",
+            "../x",
+            "apps/../..",
+            "a b",
+            "it's",
+            "dist;root/etc",
+            "dist\"x",
+            "apps/{a}",
+            "apps/$uri",
+            "apps/%h",
+            "apps/#x",
+            "apps/web\nUser=root",
+            "apps/\0x",
+        ] {
             assert!(!valid_dir(dir), "{dir}");
         }
     }

@@ -765,3 +765,39 @@ async fn adjust_resource_limits_changes_memory_when_processes_are_locked() {
             .contains("MemoryMax=1024M")
     );
 }
+
+#[tokio::test]
+async fn app_logs_refuses_unknown_or_wildcard_processes_and_folder_only_apps() {
+    let (h, cookie) = signed_in().await;
+    h.create_app("ledger", &cookie).await;
+    h.create_app_from(&support::static_app_json("docs"), &cookie)
+        .await;
+    let token = h.machine_token(true).await;
+
+    let before = h.platform.calls_matching("journal_tail").len();
+    for bad in ["*", "worker", "web*"] {
+        let res = call(
+            &h,
+            &token,
+            "app_logs",
+            json!({ "slug": "ledger", "process": bad }),
+        )
+        .await;
+        assert!(
+            error_text(&res).contains(bad),
+            "expected refusal for {bad}: {res}"
+        );
+    }
+    let folder = call(&h, &token, "app_logs", json!({ "slug": "docs" })).await;
+    assert!(error_text(&folder).contains("folders"), "{folder}");
+    assert_eq!(h.platform.calls_matching("journal_tail").len(), before);
+
+    let nginx = call(
+        &h,
+        &token,
+        "app_logs",
+        json!({ "slug": "docs", "source": "error" }),
+    )
+    .await;
+    assert!(nginx["isError"] != true, "{nginx}");
+}

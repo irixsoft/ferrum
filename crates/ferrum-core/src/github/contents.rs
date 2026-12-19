@@ -44,6 +44,12 @@ impl Api {
         full_name: &str,
         git_ref: &str,
     ) -> anyhow::Result<Listing> {
+        if !crate::apps::valid_repository(full_name) {
+            anyhow::bail!("The repository must be named owner/repo.");
+        }
+        if !crate::apps::valid_git_ref(git_ref) {
+            anyhow::bail!("Choose a valid branch, tag or commit.");
+        }
         let client = self.installed(state, super::owner_of(full_name)).await?;
         let route = format!("/repos/{full_name}/git/trees/{git_ref}?recursive=1");
         let response: TreeResponse = match client.get(&route, None::<&()>).await {
@@ -72,6 +78,15 @@ impl Api {
         git_ref: &str,
         path: &str,
     ) -> anyhow::Result<Option<String>> {
+        if !crate::apps::valid_repository(full_name) {
+            anyhow::bail!("The repository must be named owner/repo.");
+        }
+        if !crate::apps::valid_git_ref(git_ref) {
+            anyhow::bail!("Choose a valid branch, tag or commit.");
+        }
+        if !valid_repo_path(path) {
+            anyhow::bail!("The path must stay inside the repository.");
+        }
         let client = self.installed(state, super::owner_of(full_name)).await?;
         let route = format!("/repos/{full_name}/contents/{path}?ref={git_ref}");
         let found: Contents = match client.get(&route, None::<&()>).await {
@@ -93,4 +108,17 @@ impl Api {
             .with_context(|| format!("{path} did not decode as base64"))?;
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
+}
+
+fn valid_repo_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.contains("//")
+        && path
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
+        && path
+            .chars()
+            .all(|c| !c.is_control() && !matches!(c, '?' | '#' | '%' | '\\'))
 }

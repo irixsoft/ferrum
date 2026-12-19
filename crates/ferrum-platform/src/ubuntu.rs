@@ -1065,6 +1065,24 @@ fn ignore_missing(result: std::io::Result<()>) -> Result<(), PlatformError> {
     }
 }
 
+fn fetch_apt_key_argv<'a>(key_url: &'a str, out: &'a str) -> Vec<&'a str> {
+    vec![
+        "curl",
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "30",
+        key_url,
+        "-o",
+        out,
+    ]
+}
+
 fn atomic_write(path: &Path, contents: &str, mode: u32) -> Result<(), PlatformError> {
     let dir = path.parent().unwrap_or(Path::new("/"));
     std::fs::create_dir_all(dir)?;
@@ -1177,17 +1195,9 @@ impl Platform for Ubuntu {
         std::fs::create_dir_all(KEYRING_DIR)?;
         let tmp = Path::new(KEYRING_DIR).join(format!(".{name}.asc.ferrum-tmp"));
         ignore_missing(std::fs::remove_file(&tmp))?;
-        if let Err(e) = exec::run(&[
-            "curl",
-            "-fsSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "30",
-            key_url,
-            "-o",
-            &tmp.to_string_lossy(),
-        ]) {
+        let tmp_str = tmp.to_string_lossy();
+        let argv = fetch_apt_key_argv(key_url, &tmp_str);
+        if let Err(e) = exec::run(&argv) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
@@ -1562,6 +1572,13 @@ impl Platform for Ubuntu {
         depth: u32,
         token: Option<&str>,
     ) -> Result<(), PlatformError> {
+        if url.starts_with('-') || git_ref.is_some_and(|r| r.starts_with('-')) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refused an option-like git argument",
+            )
+            .into());
+        }
         let depth = depth.to_string();
         let dest = dest.to_string_lossy();
         let mut argv = vec![
@@ -1575,7 +1592,7 @@ impl Platform for Ubuntu {
         if let Some(git_ref) = git_ref {
             argv.extend(["--branch", git_ref]);
         }
-        argv.extend([url, &dest]);
+        argv.extend(["--", url, &dest]);
         let env = git_env(token);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         redacted(exec::run_env(&argv, &env), url)
@@ -1587,18 +1604,25 @@ impl Platform for Ubuntu {
         commit_sha: &str,
         token: Option<&str>,
     ) -> Result<(), PlatformError> {
+        if commit_sha.starts_with('-') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refused an option-like git argument",
+            )
+            .into());
+        }
         let dir = dir.to_string_lossy();
         let env = git_env(token);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         exec::run_env(
             &[
-                "git", "-C", &dir, "fetch", "--quiet", "--depth", "1", "origin", commit_sha,
+                "git", "-C", &dir, "fetch", "--quiet", "--depth", "1", "--", "origin", commit_sha,
             ],
             &env,
         )?;
         exec::run_env(
             &[
-                "git", "-C", &dir, "checkout", "--quiet", "--detach", commit_sha,
+                "git", "-C", &dir, "checkout", "--quiet", "--detach", commit_sha, "--",
             ],
             &GIT_ENV,
         )
@@ -2945,5 +2969,64 @@ Anywhere                   ALLOW IN    10.0.0.0/8/udp
             find_keyring(&fake, "nginx"),
             Path::new("/etc/apt/keyrings/nginx.asc")
         );
+    }
+
+    #[test]
+    fn fetch_apt_key_restricts_curl_and_redirects_to_https() {
+        let argv = fetch_apt_key_argv("https://example.com/key.asc", "/tmp/k.asc");
+        assert!(
+            argv.windows(2).any(|w| w == ["--proto", "=https"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|w| w == ["--proto-redir", "=https"]),
+            "{argv:?}"
+        );
+    }
+
+    #[test]
+    fn git_clone_and_checkout_refuse_option_like_arguments_without_executing_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        let work = dir.path().join("work");
+        let sentinel = dir.path().join("ran");
+        let origin_s = origin.to_string_lossy().to_string();
+        let work_s = work.to_string_lossy().to_string();
+        exec::run(&["git", "init", "--quiet", &origin_s]).unwrap();
+        exec::run(&[
+            "git",
+            "-C",
+            &origin_s,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "init",
+        ])
+        .unwrap();
+        exec::run(&["git", "clone", "--quiet", &origin_s, &work_s]).unwrap();
+
+        let payload = format!("--upload-pack=touch {}", sentinel.display());
+        assert!(Ubuntu.git_checkout(&work, &payload, None).is_err());
+        assert!(
+            !sentinel.exists(),
+            "git_checkout executed an injected option"
+        );
+
+        let dest = dir.path().join("clone-url");
+        assert!(Ubuntu.git_clone(&payload, None, &dest, 1, None).is_err());
+        assert!(!sentinel.exists(), "git_clone executed an injected url");
+
+        let dest_ref = dir.path().join("clone-ref");
+        assert!(
+            Ubuntu
+                .git_clone(&origin_s, Some(&payload), &dest_ref, 1, None)
+                .is_err()
+        );
+        assert!(!sentinel.exists(), "git_clone executed an injected ref");
     }
 }

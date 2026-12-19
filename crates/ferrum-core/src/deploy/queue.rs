@@ -150,6 +150,7 @@ pub fn matches<'e>(app: &App, event: &'e Event) -> Option<&'e str> {
     (event.repository() == app.repository)
         .then(|| event.pushed_tag())
         .flatten()
+        .filter(|tag| apps::valid_git_ref(tag))
 }
 
 #[cfg(test)]
@@ -191,6 +192,16 @@ mod tests {
             None
         );
         assert_eq!(matches(&ledger, &Event::Ping), None);
+        for bad in ["-evil", "--upload-pack=id", "v1..v2", "v1?x=1", "v1#a"] {
+            assert_eq!(
+                matches(
+                    &ledger,
+                    &push("irixsoft/ledger", &format!("refs/tags/{bad}"), false)
+                ),
+                None,
+                "{bad}"
+            );
+        }
     }
 
     async fn ctx(state: &State, platform: &Arc<FakePlatform>) -> Ctx {

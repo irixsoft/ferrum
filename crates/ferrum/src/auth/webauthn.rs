@@ -228,4 +228,15 @@ mod tests {
         )));
         assert_eq!(store.len(), 1);
     }
+
+    #[test]
+    fn a_flood_of_new_sign_in_challenges_does_not_push_out_a_pending_one() {
+        let store = Challenges::default();
+        let w = instance("panel.example.com").unwrap();
+        let first = store.put(Pending::Login(Box::new(start_login(&w).unwrap().1)));
+        for _ in 0..1_200 {
+            store.put(Pending::Login(Box::new(start_login(&w).unwrap().1)));
+        }
+        assert!(store.take(&first).is_some());
+    }
 }

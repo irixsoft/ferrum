@@ -477,3 +477,32 @@ async fn listing_repositories_requires_authentication() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn invalid_repository_tags_and_callback_codes_are_refused_up_front() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    let before = github.mint_calls();
+    for uri in [
+        "/api/github/repos/irixsoft/%2e%2e/tags",
+        "/api/github/repos/-bad/ledger/tags",
+        "/api/github/repos/irixsoft/./tags",
+    ] {
+        let res = h.get_with_cookie(uri, &cookie).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{uri}: {}", res.text);
+    }
+    assert_eq!(github.mint_calls(), before);
+
+    let state = h.connect_state(&cookie).await;
+    let bad = h
+        .get(&format!(
+            "/api/github/callback?code=a%2F..%2F..%2Fother&state={state}"
+        ))
+        .await;
+    assert_eq!(landed_on(&bad), format!("{FAILED}refused"));
+    assert!(
+        ferrum_core::github::manifest::consume_state(&h.db, &state)
+            .await
+            .unwrap(),
+        "a malformed callback code must not burn the pending state"
+    );
+}

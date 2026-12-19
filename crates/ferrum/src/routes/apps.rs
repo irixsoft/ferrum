@@ -137,6 +137,21 @@ async fn inspect(
     _: Caller,
     Json(body): Json<Inspect>,
 ) -> ApiResult<Json<Detected>> {
+    if !apps::valid_repository(&body.repository) {
+        return Err(ApiError::bad_request(
+            "The repository must be named owner/repo.",
+        ));
+    }
+    if !apps::valid_git_ref(&body.git_ref) {
+        return Err(ApiError::bad_request(
+            "Choose a valid branch, tag or commit.",
+        ));
+    }
+    if !apps::processes::valid_dir(&body.root) {
+        return Err(ApiError::bad_request(
+            "The root directory is relative to the repository.",
+        ));
+    }
     detect::inspect(
         &app.github,
         &app.db,
@@ -564,12 +579,10 @@ pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> Ap
     let mut preexisting = Vec::new();
     let mut dropped = None;
     if let Some(packages) = &changes.packages {
-        let wanted: Vec<String> = packages
-            .iter()
-            .filter(|p| detect::valid_package(p))
-            .cloned()
-            .collect();
-        preexisting = packages::install(app.platform.as_ref(), &app.gate, &wanted)
+        if let Some(bad) = packages.iter().find(|p| !detect::valid_package(p)) {
+            return Err(ApiError::bad_request(packages::unknown(bad)));
+        }
+        preexisting = packages::install(app.platform.as_ref(), &app.gate, packages)
             .await
             .map_err(|e| match e.downcast_ref::<ReleaseError>() {
                 Some(_) => ApiError::conflict(e.to_string()),
@@ -578,7 +591,7 @@ pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> Ap
         let gone: Vec<String> = current
             .packages
             .iter()
-            .filter(|p| !wanted.contains(p))
+            .filter(|p| !packages.contains(p))
             .cloned()
             .collect();
         if !gone.is_empty() {

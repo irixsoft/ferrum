@@ -111,3 +111,33 @@ async fn open_is_idempotent_across_restarts() {
         Some("kept".to_string())
     );
 }
+
+#[tokio::test]
+async fn wal_and_shm_sidecars_are_owner_only_on_create_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let state = State::open(dir.path()).await.unwrap();
+        state.set_setting("k", "v").await.unwrap();
+        for name in ["ferrum.db", "ferrum.db-wal", "ferrum.db-shm"] {
+            let path = dir.path().join(name);
+            assert!(path.exists(), "missing {name}");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name} was mode {mode:o}");
+        }
+    }
+    for name in ["ferrum.db", "ferrum.db-wal", "ferrum.db-shm"] {
+        let path = dir.path().join(name);
+        if !path.exists() {
+            std::fs::write(&path, b"").unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let _reopened = State::open(dir.path()).await.unwrap();
+    for name in ["ferrum.db", "ferrum.db-wal", "ferrum.db-shm"] {
+        let path = dir.path().join(name);
+        if path.exists() {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name} stayed mode {mode:o} after reopen");
+        }
+    }
+}

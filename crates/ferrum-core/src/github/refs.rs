@@ -26,6 +26,9 @@ struct CommitRef {
 impl Api {
     /// The repository's tags, newest first as far as their names say.
     pub async fn tags(&self, state: &State, repository: &str) -> anyhow::Result<Vec<Tag>> {
+        if !crate::apps::valid_repository(repository) {
+            anyhow::bail!("The repository must be named owner/repo.");
+        }
         let client = self.installed(state, super::owner_of(repository)).await?;
         let mut found: Vec<Tag> = Vec::new();
         for page in 1..=MAX_PAGES {

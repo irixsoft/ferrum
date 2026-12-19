@@ -228,6 +228,20 @@ async fn removing_a_version_that_is_not_installed_is_not_found() {
 }
 
 #[tokio::test]
+async fn removing_an_invalid_version_or_unknown_runtime_is_refused_up_front() {
+    let (h, cookie) = signed_in().await;
+    for uri in ["/api/runtimes/bun/1.4", "/api/runtimes/bun/..%2fnode"] {
+        let res = h.delete_with_cookie(uri, &cookie).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{uri}: {}", res.text);
+    }
+    for uri in ["/api/runtimes/static/1.0.0", "/api/runtimes/python/3.12.0"] {
+        let res = h.delete_with_cookie(uri, &cookie).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{uri}: {}", res.text);
+    }
+    assert!(h.platform.calls_matching("remove_tree").is_empty());
+}
+
+#[tokio::test]
 async fn a_write_token_cannot_remove_a_version() {
     let (h, cookie) = signed_in().await;
     h.pretend_toolchain(RuntimeKind::Bun, "1.4.6").await;
