@@ -147,6 +147,43 @@ async fn a_delivery_signed_by_any_connected_app_is_accepted() {
 }
 
 #[tokio::test]
+async fn a_delivery_signed_by_another_accounts_app_is_refused() {
+    let h = connected().await;
+    h.connect_org_github().await;
+
+    let personal = push_payload("irixsoft/ledger", "refs/tags/v9.9.9", "abc123");
+    assert_eq!(
+        h.webhook(
+            "push",
+            "d-cross-1",
+            &sign(ORG_WEBHOOK_SECRET, &personal),
+            &personal
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let org = push_payload("acme/site", "refs/tags/v1.0.0", "def456");
+    assert_eq!(
+        h.webhook("push", "d-cross-2", &sign(SECRET, &org), &org)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(h.deliveries().await.is_empty());
+
+    let cased = push_payload("IRIXSOFT/ledger", "refs/tags/v1.0.0", "abc123");
+    assert_eq!(
+        h.webhook("push", "d-case", &sign(SECRET, &cased), &cased)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(h.deliveries().await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_delivery_arriving_with_no_connection_is_refused() {
     let h = harness().await;
     let body = push_payload("irixsoft/ledger", "refs/heads/main", "abc123");

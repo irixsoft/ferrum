@@ -8,6 +8,7 @@ use webauthn_rs::prelude::*;
 use webauthn_rs_proto::ResidentKeyRequirement;
 
 pub const CHALLENGE_TTL: Duration = Duration::from_secs(300);
+const MAX_CHALLENGES: usize = 1_024;
 const RP_NAME: &str = "Ferrum";
 
 pub fn instance(hostname: &str) -> anyhow::Result<Webauthn> {
@@ -76,6 +77,16 @@ impl Challenges {
         let id = Uuid::new_v4().to_string();
         let mut held = self.0.lock().expect("challenge store poisoned");
         held.retain(|_, (issued, _)| issued.elapsed() < CHALLENGE_TTL);
+        while held.len() >= MAX_CHALLENGES {
+            let Some(oldest) = held
+                .iter()
+                .min_by_key(|(_, (issued, _))| *issued)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            held.remove(&oldest);
+        }
         held.insert(id.clone(), (Instant::now(), pending));
         id
     }
@@ -227,5 +238,19 @@ mod tests {
                 .1,
         )));
         assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn challenges_are_capped_and_evict_the_oldest() {
+        let store = Challenges::default();
+        let w = instance("panel.example.com").unwrap();
+        let first = store.put(Pending::Login(Box::new(start_login(&w).unwrap().1)));
+        let mut last = String::new();
+        for _ in 0..1_200 {
+            last = store.put(Pending::Login(Box::new(start_login(&w).unwrap().1)));
+        }
+        assert!(store.len() <= 1_024, "len = {}", store.len());
+        assert!(store.take(&first).is_none());
+        assert!(store.take(&last).is_some());
     }
 }

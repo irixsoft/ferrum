@@ -356,6 +356,34 @@ async fn a_writing_token_cannot_create_people_links_or_tokens() {
 }
 
 #[tokio::test]
+async fn a_write_token_cannot_revoke_an_api_token_or_parse_bodies_on_panel_routes() {
+    let (h, cookie) = signed_in().await;
+    let minted = h
+        .post_with_cookie("/api/tokens", r#"{"name":"other"}"#, &cookie)
+        .await;
+    assert_eq!(minted.status, StatusCode::OK, "{}", minted.json);
+    let victim_id = minted.json["token"]["id"].as_str().unwrap().to_string();
+    let victim_secret = minted.json["secret"].as_str().unwrap().to_string();
+
+    let token = h.machine_token(false).await;
+    let revoke = h
+        .delete_with_bearer(&format!("/api/tokens/{victim_id}"), &token)
+        .await;
+    assert_eq!(revoke.status, StatusCode::FORBIDDEN, "{}", revoke.json);
+    assert_eq!(revoke.json["error"], "Sign in to the panel to do that.");
+    assert_eq!(
+        h.get_with_bearer("/api/me", &victim_secret).await.status,
+        StatusCode::OK
+    );
+
+    for uri in ["/api/tokens", "/api/users"] {
+        let res = h.post_with_bearer(uri, "", &token).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{uri}: {}", res.text);
+        assert_eq!(res.json["error"], "Sign in to the panel to do that.");
+    }
+}
+
+#[tokio::test]
 async fn removing_a_person_takes_their_passkeys_and_sessions() {
     let (h, cookie) = signed_in().await;
     let link = h.enrollment("Teammate").await;

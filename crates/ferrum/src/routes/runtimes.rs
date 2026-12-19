@@ -155,6 +155,11 @@ async fn remove(
 ) -> ApiResult<StatusCode> {
     caller.person()?;
     let kind = kind(&name)?;
+    if !runtime::by_kind(kind).valid_version(&version) {
+        return Err(ApiError::bad_request(format!(
+            "{version} is not a full {kind} version."
+        )));
+    }
     match toolchain::remove(
         &app.db,
         app.platform.as_ref(),
