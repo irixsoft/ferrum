@@ -578,9 +578,28 @@ export interface NewFirewallRule {
   note: string;
 }
 
+export type BanWindow = "5m" | "10m" | "1h" | "1d";
+export type FirstBan = "10m" | "1h" | "1d" | "1w";
+
+export interface Fail2banSettings {
+  failures: number;
+  window: BanWindow;
+  first_ban: FirstBan;
+  repeat_offenders: boolean;
+}
+
+export interface Bans {
+  /** fail2ban is installed and running. */
+  on: boolean;
+  jails: string[];
+  banned: BannedIp[];
+  allowlist: string[];
+  settings: Fail2banSettings;
+}
+
 export interface Security {
   firewall: Firewall;
-  bans: { installed: boolean; jails: string[]; banned: BannedIp[]; allowlist: string[] };
+  bans: Bans;
   updates: { enabled: boolean };
   ssh: { port: number; password_auth: boolean; keys: KeyFingerprint[] };
   jobs: { firewall: JobStatus; fail2ban: JobStatus; updates: JobStatus };

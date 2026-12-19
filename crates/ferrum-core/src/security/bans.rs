@@ -6,7 +6,7 @@ use ferrum_platform::ubuntu::{
 use ferrum_platform::{Ban, Platform, PlatformError, ServiceAction};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -333,8 +333,8 @@ pub fn enable(
 }
 
 pub async fn status(state: &State, platform: &dyn Platform) -> anyhow::Result<Bans> {
-    let installed = platform.service_is_active(FAIL2BAN_UNIT);
-    let (jails, banned) = if installed {
+    let on = platform.service_is_active(FAIL2BAN_UNIT);
+    let (jails, banned) = if on {
         let jails = platform.fail2ban_jails()?;
         let mut banned: Vec<Ban> = Vec::new();
         for jail in &jails {
@@ -345,11 +345,26 @@ pub async fn status(state: &State, platform: &dyn Platform) -> anyhow::Result<Ba
         (Vec::new(), Vec::new())
     };
     Ok(Bans {
-        installed,
+        on,
         jails,
         banned,
         allowlist: allowlist(state).await?,
+        settings: settings(state).await?,
     })
+}
+
+pub async fn save_settings(
+    state: &State,
+    platform: &dyn Platform,
+    new: &Settings,
+) -> anyhow::Result<()> {
+    if !platform.service_is_active(FAIL2BAN_UNIT) {
+        return Err(SecurityError::Fail2banOff.into());
+    }
+    apply(platform, new, &allowlist(state).await?)?;
+    state
+        .set_setting(SETTINGS_KEY, &serde_json::to_string(new)?)
+        .await
 }
 
 pub fn unban(platform: &dyn Platform, ip: &str) -> anyhow::Result<()> {
@@ -370,24 +385,67 @@ pub fn unban(platform: &dyn Platform, ip: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Persisted in the jail file, so it survives `fail2ban-client reload` and a reboot.
-pub async fn allow(state: &State, platform: &dyn Platform, ip: &str) -> anyhow::Result<()> {
-    let address: IpAddr = ip
-        .trim()
-        .parse()
-        .map_err(|_| SecurityError::BadAddress(ip.to_string()))?;
+fn network_form(text: &str) -> Option<String> {
+    let (address, prefix) = match text.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (text, None),
+    };
+    let address: IpAddr = address.parse().ok()?;
+    let max = if address.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        None => max,
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            p.parse::<u32>().ok().filter(|&n| n <= max)?
+        }
+        Some(_) => return None,
+    };
+    if prefix == max {
+        return Some(address.to_string());
+    }
+    let network = match address {
+        IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from_bits(
+            v4.to_bits() & u32::MAX.checked_shl(32 - prefix).unwrap_or(0),
+        )),
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(
+            v6.to_bits() & u128::MAX.checked_shl(128 - prefix).unwrap_or(0),
+        )),
+    };
+    Some(format!("{network}/{prefix}"))
+}
+
+pub async fn allow(state: &State, platform: &dyn Platform, text: &str) -> anyhow::Result<()> {
+    let text = text.trim();
+    let entry = network_form(text).ok_or_else(|| SecurityError::BadEntry(text.to_string()))?;
     let mut list = allowlist(state).await?;
-    let entry = address.to_string();
-    let added = !list.contains(&entry);
-    if added {
-        list.push(entry);
+    if list.contains(&entry) {
+        return Ok(());
     }
-    let current = settings(state).await?;
-    apply(platform, &current, &list)?;
-    if added {
-        state.set_setting(ALLOWLIST_KEY, &list.join(" ")).await?;
+    list.push(entry);
+    store_allowlist(state, platform, &list).await
+}
+
+pub async fn disallow(state: &State, platform: &dyn Platform, text: &str) -> anyhow::Result<()> {
+    let text = text.trim();
+    let entry = network_form(text).unwrap_or_else(|| text.to_string());
+    let mut list = allowlist(state).await?;
+    let before = list.len();
+    list.retain(|e| *e != entry);
+    if list.len() == before {
+        return Ok(());
     }
-    Ok(())
+    store_allowlist(state, platform, &list).await
+}
+
+/// While fail2ban is off the list is only stored; `enable` writes it into the jail file.
+async fn store_allowlist(
+    state: &State,
+    platform: &dyn Platform,
+    list: &[String],
+) -> anyhow::Result<()> {
+    if platform.service_is_active(FAIL2BAN_UNIT) {
+        apply(platform, &settings(state).await?, list)?;
+    }
+    state.set_setting(ALLOWLIST_KEY, &list.join(" ")).await
 }
 
 #[cfg(test)]
@@ -653,7 +711,7 @@ logpath = /var/log/nginx/*error.log
             port: 2222,
             password_auth: true,
         });
-        assert!(!status(&state, &p).await.unwrap().installed);
+        assert!(!status(&state, &p).await.unwrap().on);
         enable(&p, &Settings::default(), &allowlist(&state).await.unwrap()).unwrap();
         let calls = p.calls();
         let install = calls
@@ -695,7 +753,7 @@ logpath = /var/log/nginx/*error.log
         p.ban("nginx-botsearch", "45.148.10.87");
         p.ban("nginx-botsearch", "185.220.101.4");
         let s = status(&state, &p).await.unwrap();
-        assert!(s.installed);
+        assert!(s.on);
         assert_eq!(s.jails, vec!["sshd", "nginx-botsearch"]);
         assert_eq!(s.banned.len(), 3);
         unban(&p, "45.148.10.87").unwrap();
@@ -709,34 +767,150 @@ logpath = /var/log/nginx/*error.log
     }
 
     #[tokio::test]
-    async fn the_allowlist_is_kept_in_settings_and_written_into_the_jail_file() {
+    async fn an_entry_is_stored_in_its_network_form() {
         let (_d, state) = state().await;
         let p = FakePlatform::new();
-        let bad = allow(&state, &p, "not-an-ip").await.unwrap_err();
-        assert!(matches!(
-            bad.downcast_ref::<SecurityError>(),
-            Some(SecurityError::BadAddress(_))
-        ));
-        assert!(p.written(FAIL2BAN_JAIL_LOCAL).is_none());
-        allow(&state, &p, " 203.0.113.9 ").await.unwrap();
-        allow(&state, &p, "203.0.113.9").await.unwrap();
-        allow(&state, &p, "2001:db8::1").await.unwrap();
+        for typed in [
+            "203.0.113.7/24",
+            " 203.0.113.7/32 ",
+            "2001:db8::1/128",
+            "2001:db8::5/64",
+        ] {
+            allow(&state, &p, typed).await.unwrap();
+        }
         assert_eq!(
             allowlist(&state).await.unwrap(),
-            vec!["203.0.113.9", "2001:db8::1"]
+            vec![
+                "203.0.113.0/24",
+                "203.0.113.7",
+                "2001:db8::1",
+                "2001:db8::/64"
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn adding_an_entry_already_present_changes_nothing_and_succeeds() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        p.set_active(FAIL2BAN_UNIT);
+        allow(&state, &p, "203.0.113.0/24").await.unwrap();
+        let calls = p.calls().len();
+        allow(&state, &p, "203.0.113.0/24").await.unwrap();
+        assert_eq!(allowlist(&state).await.unwrap(), vec!["203.0.113.0/24"]);
+        assert_eq!(p.calls().len(), calls, "{:#?}", p.calls());
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_is_not_an_address_or_range_is_refused() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        p.set_active(FAIL2BAN_UNIT);
+        for typed in ["example.com", "203.0.113.0/33", "300.1.1.1"] {
+            let err = allow(&state, &p, typed).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("{typed} is not an IP address or range.")
+            );
+        }
+        assert!(allowlist(&state).await.unwrap().is_empty());
+        assert!(p.calls_matching("write_file").is_empty());
+    }
+
+    #[tokio::test]
+    async fn saving_settings_while_on_rewrites_the_jail_file_reloads_and_stores_them() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        p.set_active(FAIL2BAN_UNIT);
+        allow(&state, &p, "203.0.113.9").await.unwrap();
+        let reloads = p.calls_matching("service reload fail2ban").len();
+        let new = Settings {
+            failures: Failures::new(5).unwrap(),
+            window: Window::OneHour,
+            first_ban: FirstBan::OneDay,
+            repeat_offenders: false,
+        };
+
+        save_settings(&state, &p, &new).await.unwrap();
+
+        assert_eq!(
+            p.written(FAIL2BAN_JAIL_LOCAL).as_deref(),
+            Some(jail_local(&new, &["203.0.113.9".into()], 22).as_str())
+        );
+        assert_eq!(
+            p.calls_matching("service reload fail2ban").len(),
+            reloads + 1
+        );
+        assert_eq!(settings(&state).await.unwrap(), new);
+    }
+
+    #[tokio::test]
+    async fn a_save_whose_check_fails_leaves_the_stored_settings_as_they_were() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        p.set_active(FAIL2BAN_UNIT);
+        apply(&p, &Settings::default(), &[]).unwrap();
+        let before = p.written(FAIL2BAN_JAIL_LOCAL);
+        p.fail_next("fail2ban_check");
+
+        let err = save_settings(
+            &state,
+            &p,
+            &Settings {
+                failures: Failures::new(5).unwrap(),
+                ..Settings::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "The host refused: scripted failure");
+        assert!(state.get_setting(SETTINGS_KEY).await.unwrap().is_none());
+        assert_eq!(p.written(FAIL2BAN_JAIL_LOCAL), before);
+        assert_eq!(p.calls_matching("service reload fail2ban").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn entries_added_and_removed_while_off_are_only_stored_until_fail2ban_is_turned_on() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        p.answer_installed(&[FAIL2BAN_UNIT]);
+        allow(&state, &p, "203.0.113.7/24").await.unwrap();
+        allow(&state, &p, "198.51.100.7").await.unwrap();
+        disallow(&state, &p, "198.51.100.7").await.unwrap();
+        assert_eq!(allowlist(&state).await.unwrap(), vec!["203.0.113.0/24"]);
+        assert!(p.calls_matching("write_file").is_empty());
+        assert!(p.calls_matching("fail2ban_check").is_empty());
+
+        let list = allowlist(&state).await.unwrap();
+        enable(&p, &settings(&state).await.unwrap(), &list).unwrap();
         assert!(
             p.written(FAIL2BAN_JAIL_LOCAL)
                 .unwrap()
-                .contains("ignoreip = 127.0.0.1/8 ::1 203.0.113.9 2001:db8::1\n")
+                .contains("ignoreip = 127.0.0.1/8 ::1 203.0.113.0/24\n")
         );
+    }
+
+    #[tokio::test]
+    async fn removing_an_entry_while_on_rewrites_the_file_without_it_and_reloads() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        p.set_active(FAIL2BAN_UNIT);
+        allow(&state, &p, "203.0.113.0/24").await.unwrap();
+        allow(&state, &p, "2001:db8::/64").await.unwrap();
+        let reloads = p.calls_matching("service reload fail2ban").len();
+
+        disallow(&state, &p, "203.0.113.0/24").await.unwrap();
+
         assert!(
-            p.calls_matching("service reload").is_empty(),
-            "not running yet"
+            p.written(FAIL2BAN_JAIL_LOCAL)
+                .unwrap()
+                .contains("ignoreip = 127.0.0.1/8 ::1 2001:db8::/64\n")
         );
-        p.set_active("fail2ban");
-        allow(&state, &p, "198.51.100.7").await.unwrap();
-        assert_eq!(p.calls_matching("service reload fail2ban").len(), 1);
-        assert_eq!(status(&state, &p).await.unwrap().allowlist.len(), 3);
+        assert_eq!(
+            p.calls_matching("service reload fail2ban").len(),
+            reloads + 1
+        );
+        assert_eq!(allowlist(&state).await.unwrap(), vec!["2001:db8::/64"]);
     }
 }

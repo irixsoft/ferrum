@@ -16,6 +16,7 @@ import type {
   Detected,
   Enrolled,
   EnvChange,
+  Fail2banSettings,
   Firewall,
   FirewallRule,
   GithubHandoff,
@@ -688,9 +689,28 @@ export function useUnban() {
   );
 }
 
-export function useAllowlist() {
-  return useInvalidating(keys.security, (ip: string) => request<void>("/security/allowlist", body({ ip })));
+/** The answer is the re-read security view; a refusal re-reads it too. */
+function useBansWrite<T>(send: (input: T) => Promise<Security>) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: send,
+    onSuccess: (security) => client.setQueryData(keys.security, security),
+    onError: () => client.invalidateQueries({ queryKey: keys.security }),
+  });
 }
+
+export const useAllowlist = () =>
+  useBansWrite((ip: string) => request<Security>("/security/allowlist", body({ ip })));
+
+export const useRemoveAllowlistEntry = () =>
+  useBansWrite((entry: string) =>
+    request<Security>(`/security/allowlist/${encodeURIComponent(entry)}`, { method: "DELETE" }),
+  );
+
+export const useSaveFail2banSettings = () =>
+  useBansWrite((settings: Fail2banSettings) =>
+    request<Security>("/security/fail2ban/settings", body(settings, "PUT")),
+  );
 
 export function useDisablePasswords() {
   return useInvalidating(keys.security, (name: string) =>
