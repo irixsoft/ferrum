@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT r.id AS \"id!\", r.app_id AS \"app_id!\", r.dir AS \"dir!\", r.git_ref AS \"git_ref!\",\n                  r.commit_sha AS \"commit_sha!\", r.commit_message, r.built_at AS \"built_at!\",\n                  (a.current_release_id = r.id) AS \"current!: bool\"\n           FROM releases r JOIN apps a ON a.id = r.app_id\n           WHERE ? IS NULL OR r.app_id = ?\n           ORDER BY r.rowid DESC",
+  "query": "SELECT r.id AS \"id!\", r.app_id AS \"app_id!\", r.dir AS \"dir!\", r.git_ref AS \"git_ref!\",\n                  r.commit_sha AS \"commit_sha!\", r.commit_message, r.built_at AS \"built_at!\",\n                  r.runtime_kind AS \"runtime_kind: RuntimeKind\", r.runtime_version,\n                  (a.current_release_id = r.id) AS \"current!: bool\"\n           FROM releases r JOIN apps a ON a.id = r.app_id\n           WHERE ? IS NULL OR r.app_id = ?\n           ORDER BY r.rowid DESC",
   "describe": {
     "columns": [
       {
@@ -39,8 +39,18 @@
         "type_info": "Text"
       },
       {
-        "name": "current!: bool",
+        "name": "runtime_kind: RuntimeKind",
         "ordinal": 7,
+        "type_info": "Text"
+      },
+      {
+        "name": "runtime_version",
+        "ordinal": 8,
+        "type_info": "Text"
+      },
+      {
+        "name": "current!: bool",
+        "ordinal": 9,
         "type_info": "Integer"
       }
     ],
@@ -55,8 +65,10 @@
       false,
       true,
       false,
+      true,
+      true,
       false
     ]
   },
-  "hash": "fca648dff5440799a9a9cd9cca58ea01f76b769f2bf2338bbd50d0e52680a16c"
+  "hash": "4d45c6374eedab23a3bbeec8bff8349e00f5ac84d14164a634e667945cdc8acd"
 }
