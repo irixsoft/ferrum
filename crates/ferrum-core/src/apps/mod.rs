@@ -280,23 +280,23 @@ fn processes_changed(current: &[Process], incoming: &[NewProcess]) -> bool {
     let mut a: Vec<ProcessShape<'_>> = current
         .iter()
         .map(|p| ProcessShape {
-            name: &p.name,
-            start: p.start(),
-            dir: &p.dir,
+            name: p.name.trim(),
+            start: p.start().map(str::trim),
+            dir: p.dir.trim(),
             port: p.port.is_some(),
-            health: p.health_path.as_deref(),
-            static_dir: p.static_dir(),
+            health: p.health_path.as_deref().map(str::trim),
+            static_dir: p.static_dir().map(str::trim),
         })
         .collect();
     let mut b: Vec<ProcessShape<'_>> = incoming
         .iter()
         .map(|p| ProcessShape {
-            name: &p.name,
-            start: p.start.as_deref(),
-            dir: &p.dir,
+            name: p.name.trim(),
+            start: p.start.as_deref().map(str::trim),
+            dir: p.dir.trim(),
             port: p.port,
-            health: p.health.as_deref(),
-            static_dir: p.static_dir.as_deref(),
+            health: p.health.as_deref().map(str::trim),
+            static_dir: p.static_dir.as_deref().map(str::trim),
         })
         .collect();
     a.sort_unstable();
@@ -318,10 +318,12 @@ fn routes_changed(current: &[Route], incoming: &[NewRoute]) -> bool {
     a != b
 }
 
-fn packages_changed(current: &[String], incoming: &[String]) -> bool {
-    let a: std::collections::BTreeSet<&str> = current.iter().map(String::as_str).collect();
-    let b: std::collections::BTreeSet<&str> = incoming.iter().map(String::as_str).collect();
-    a != b
+fn packages_added(current: &[String], incoming: &[String]) -> bool {
+    incoming.iter().any(|p| !current.contains(p))
+}
+
+fn command_changed(current: &Option<String>, incoming: &Option<String>) -> bool {
+    current.as_deref().map(str::trim) != incoming.as_deref().map(str::trim)
 }
 
 pub fn refuse_locked(app: &App, changes: &AppChanges) -> Result<(), AppError> {
@@ -343,13 +345,15 @@ pub fn refuse_locked(app: &App, changes: &AppChanges) -> Result<(), AppError> {
         return Err(AppError::Locked { field: "version" });
     }
     if let Some(commands) = &changes.commands {
-        if app.locked(FileKey::Install) && commands.install != app.commands.install {
+        if app.locked(FileKey::Install) && command_changed(&app.commands.install, &commands.install)
+        {
             return Err(AppError::Locked { field: "install" });
         }
-        if app.locked(FileKey::Build) && commands.build != app.commands.build {
+        if app.locked(FileKey::Build) && command_changed(&app.commands.build, &commands.build) {
             return Err(AppError::Locked { field: "build" });
         }
-        if app.locked(FileKey::Migrate) && commands.migrate != app.commands.migrate {
+        if app.locked(FileKey::Migrate) && command_changed(&app.commands.migrate, &commands.migrate)
+        {
             return Err(AppError::Locked { field: "migrate" });
         }
     }
@@ -359,12 +363,13 @@ pub fn refuse_locked(app: &App, changes: &AppChanges) -> Result<(), AppError> {
                 return Err(AppError::Locked { field: "processes" });
             }
         } else if app.locked(FileKey::Start) {
-            let current = app.process(WEB).and_then(Process::start);
+            let current = app.process(WEB).and_then(Process::start).map(str::trim);
             let next = processes
                 .iter()
-                .find(|p| p.name == WEB)
+                .find(|p| p.name.trim() == WEB)
                 .filter(|p| !p.is_folder())
-                .and_then(|p| p.start.as_deref());
+                .and_then(|p| p.start.as_deref())
+                .map(str::trim);
             if next != current {
                 return Err(AppError::Locked { field: "start" });
             }
@@ -382,7 +387,7 @@ pub fn refuse_locked(app: &App, changes: &AppChanges) -> Result<(), AppError> {
         && changes
             .packages
             .as_deref()
-            .is_some_and(|p| packages_changed(&app.packages, p))
+            .is_some_and(|p| packages_added(&app.packages, p))
     {
         return Err(AppError::Locked { field: "packages" });
     }
@@ -2128,5 +2133,66 @@ pub(crate) mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn a_locked_command_written_over_several_lines_is_unchanged_when_sent_back_trimmed() {
+        let mut a = following_app(FileRecord {
+            build: Some("bun install &&\nbun run build\n".into()),
+            processes: true,
+            ..FileRecord::default()
+        });
+        a.commands.build = Some("bun install &&\nbun run build\n".into());
+        a.processes[0].kind = ProcessKind::Command {
+            start: "bun run start\n".into(),
+        };
+        let mut sent = NewProcess::from(&a.processes[0]);
+        sent.start = Some("bun run start".into());
+        let mut commands = a.commands.clone();
+        commands.build = Some("bun install &&\nbun run build".into());
+        assert!(
+            refuse_locked(
+                &a,
+                &AppChanges {
+                    commands: Some(commands),
+                    processes: Some(vec![sent]),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_locked_package_list_can_lose_a_package_but_not_gain_one() {
+        let mut a = following_app(FileRecord {
+            packages: true,
+            ..FileRecord::default()
+        });
+        a.packages = vec!["ffmpeg".into(), "imagemagick".into()];
+        assert!(
+            refuse_locked(
+                &a,
+                &AppChanges {
+                    packages: Some(vec!["ffmpeg".into()]),
+                    ..AppChanges::default()
+                },
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            refuse_locked(
+                &a,
+                &AppChanges {
+                    packages: Some(vec![
+                        "ffmpeg".into(),
+                        "imagemagick".into(),
+                        "poppler-utils".into()
+                    ]),
+                    ..AppChanges::default()
+                },
+            ),
+            Err(AppError::Locked { field: "packages" })
+        ));
     }
 }

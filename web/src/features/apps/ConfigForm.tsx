@@ -830,15 +830,13 @@ function ListEditor({
           {items.map((item) => (
             <Badge key={item} mono={mono}>
               {item}
-              {locked ? null : (
-                <button
-                  onClick={() => onChange(items.filter((i) => i !== item))}
-                  aria-label={`Remove ${item}`}
-                  className="text-ink-4 hover:text-ink"
-                >
-                  <X size={11} />
-                </button>
-              )}
+              <button
+                onClick={() => onChange(items.filter((i) => i !== item))}
+                aria-label={`Remove ${item}`}
+                className="text-ink-4 hover:text-ink"
+              >
+                <X size={11} />
+              </button>
             </Badge>
           ))}
           {source && !locked ? <Badge tone="accent">Detected — {source}</Badge> : null}
