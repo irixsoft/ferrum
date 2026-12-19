@@ -5,8 +5,51 @@ use ferrum_platform::ubuntu::{NGINX_CONF_DIR, NGINX_UNIT, nginx_repo_line};
 use ferrum_platform::{KnownRelease, Platform, PlatformError, ServiceAction};
 use std::path::{Path, PathBuf};
 
-const ACME_CONF: &str = include_str!("../../../../packaging/nginx-acme.conf");
+const ACME_TMPL: &str = include_str!("../../../../packaging/nginx-acme.conf");
 const PANEL_TMPL: &str = include_str!("../../../../packaging/nginx-panel.conf.tmpl");
+
+/// Cloudflare's published edge ranges, from https://www.cloudflare.com/ips/.
+const CLOUDFLARE_RANGES: [&str; 22] = [
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+
+/// Also trusts Cloudflare's edge, and only it, for the visitor's address and scheme.
+pub fn acme_conf() -> String {
+    let lines = |f: fn(&str) -> String| {
+        CLOUDFLARE_RANGES
+            .iter()
+            .map(|r| f(r))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    ACME_TMPL
+        .replace(
+            "{{real_ip_from}}",
+            &lines(|r| format!("set_real_ip_from {r};")),
+        )
+        .replace("{{cloudflare_geo}}", &lines(|r| format!("    {r} 1;")))
+}
 
 const REPO_KEY_URL: &str = "https://nginx.org/keys/nginx_signing.key";
 
@@ -24,19 +67,20 @@ pub fn install(
 ) -> Result<(), PlatformError> {
     platform.add_apt_repo("nginx", REPO_KEY_URL, &nginx_repo_line(release.codename))?;
     platform.install_packages(&["nginx"])?;
-    platform.write_file(&acme_conf_path(), ACME_CONF, 0o644)?;
+    platform.write_file(&acme_conf_path(), &acme_conf(), 0o644)?;
     platform.nginx_test()?;
     platform.service(ServiceAction::EnableNow, NGINX_UNIT)
 }
 
-/// The shipped defaults (the ACME root on 80, the refused handshake on 443) are rewritten
-/// whenever the file on disk differs, so a box updated in place gets a newer one.
+/// The shipped defaults are rewritten whenever the file on disk differs, so a box updated in
+/// place gets a newer one.
 pub fn refresh_defaults(platform: &dyn Platform) -> Result<bool, PlatformError> {
     let path = acme_conf_path();
-    if platform.read_file(&path)?.as_deref() == Some(ACME_CONF) {
+    let conf = acme_conf();
+    if platform.read_file(&path)?.as_deref() == Some(conf.as_str()) {
         return Ok(false);
     }
-    replace_and_reload(platform, &path, ACME_CONF)?;
+    replace_and_reload(platform, &path, &conf)?;
     Ok(true)
 }
 
@@ -242,23 +286,24 @@ mod tests {
     #[test]
     fn the_upgrade_map_is_defined_exactly_once() {
         let panel = render_panel_vhost("p.example.com", Path::new("/c"));
-        assert!(ACME_CONF.contains("map $http_upgrade $connection_upgrade"));
+        assert!(acme_conf().contains("map $http_upgrade $connection_upgrade"));
         assert!(!panel.contains("map $http_upgrade"));
     }
 
     #[test]
     fn an_unknown_name_on_443_gets_a_refused_handshake_and_a_stale_default_file_is_replaced() {
-        let block = ACME_CONF.find("listen 443 ssl default_server;").unwrap();
-        assert!(ACME_CONF[block..].contains("ssl_reject_handshake on;"));
-        assert!(ACME_CONF.contains("listen [::]:443 ssl default_server;"));
-        assert!(ACME_CONF.contains("listen 80 default_server;"));
+        let conf = acme_conf();
+        let block = conf.find("listen 443 ssl default_server;").unwrap();
+        assert!(conf[block..].contains("ssl_reject_handshake on;"));
+        assert!(conf.contains("listen [::]:443 ssl default_server;"));
+        assert!(conf.contains("listen 80 default_server;"));
 
         let p = FakePlatform::new();
         p.write_file(&acme_conf_path(), "server {}", 0o644).unwrap();
         assert!(refresh_defaults(&p).unwrap());
         assert_eq!(
             p.written(&acme_conf_path().to_string_lossy()).as_deref(),
-            Some(ACME_CONF)
+            Some(conf.as_str())
         );
         assert_eq!(p.calls_matching("service reload nginx").len(), 1);
         assert!(!refresh_defaults(&p).unwrap());
@@ -266,8 +311,28 @@ mod tests {
     }
 
     #[test]
+    fn the_visitor_address_and_scheme_are_trusted_from_cloudflare_alone() {
+        let conf = acme_conf();
+        assert!(!conf.contains("{{"), "{conf}");
+        assert!(conf.contains("real_ip_header CF-Connecting-IP;"));
+        for range in CLOUDFLARE_RANGES {
+            assert!(
+                conf.contains(&format!("set_real_ip_from {range};")),
+                "{range}"
+            );
+            assert!(conf.contains(&format!("    {range} 1;")), "{range}");
+        }
+        assert_eq!(
+            conf.matches("set_real_ip_from").count(),
+            CLOUDFLARE_RANGES.len()
+        );
+        assert!(conf.contains("geo $realip_remote_addr $ferrum_via_cloudflare {\n    default 0;"));
+        assert!(conf.contains("\"1:https\" https;"));
+    }
+
+    #[test]
     fn the_challenge_root_matches_the_shipped_config() {
-        assert!(ACME_CONF.contains(&format!("root {ACME_ROOT};")));
+        assert!(acme_conf().contains(&format!("root {ACME_ROOT};")));
         assert!(ACME_WEBROOT.starts_with(ACME_ROOT));
     }
 

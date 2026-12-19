@@ -278,12 +278,15 @@ pub fn remove(current: &[Domain], name: &str) -> Result<Vec<NewDomain>, AppError
         .collect())
 }
 
-/// Every wildcard names a provider that exists.
+/// Every wildcard names a provider, and every named provider exists.
 pub(super) async fn check_providers(
     tx: &mut Transaction<'_, Sqlite>,
     domains: &[NewDomain],
 ) -> anyhow::Result<()> {
-    for d in domains.iter().filter(|d| is_wildcard(&d.domain)) {
+    for d in domains
+        .iter()
+        .filter(|d| is_wildcard(&d.domain) || d.dns_provider_id.is_some())
+    {
         let id = d.dns_provider_id.as_deref().unwrap_or_default();
         let found = sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!: i64" FROM dns_providers WHERE id = ?"#,
@@ -291,8 +294,15 @@ pub(super) async fn check_providers(
         )
         .fetch_one(&mut **tx)
         .await?;
-        if found == 0 {
+        if found == 0 && is_wildcard(&d.domain) {
             return Err(invalid(WILDCARD_NEEDS_PROVIDER).into());
+        }
+        if found == 0 {
+            return Err(invalid(format!(
+                "{} names a DNS provider that does not exist.",
+                d.domain
+            ))
+            .into());
         }
     }
     Ok(())

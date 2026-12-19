@@ -32,6 +32,10 @@ fn headers(app: &App) -> String {
     )
 }
 
+/// Skipped when Cloudflare already took the visitor's HTTPS, as Flexible mode does, or it loops.
+const TO_HTTPS: &str =
+    "    if ($ferrum_to_https) {\n        return 301 https://$host$request_uri;\n    }\n\n";
+
 const PROXY_TIMEOUT: &str = "3600s";
 const WEBSOCKET_TIMEOUT: &str = "86400s";
 
@@ -57,17 +61,18 @@ pub fn render_vhost(app: &App, with_tls: &[String]) -> String {
             Job::Serve => {
                 out.push_str(&plain_server(&app.slug, name));
                 if tls(name) {
-                    out.push_str(
-                        "    location / {\n        return 301 https://$host$request_uri;\n    }\n}\n",
-                    );
+                    out.push_str(TO_HTTPS);
+                }
+                out.push_str(&headers(app));
+                out.push_str(&body(app, &row.target));
+                out.push_str("}\n");
+                if tls(name) {
                     out.push_str(&tls_server(&app.slug, name));
                     out.push_str(&headers(app));
                     out.push_str(&acme());
-                } else {
-                    out.push_str(&headers(app));
+                    out.push_str(&body(app, &row.target));
+                    out.push_str("}\n");
                 }
-                out.push_str(&body(app, &row.target));
-                out.push_str("}\n");
             }
             Job::Redirect => {
                 let Some(target) = redirect_target(app, row) else {
@@ -208,7 +213,7 @@ fn body(app: &App, target: &str) -> String {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $ferrum_scheme;
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
@@ -348,8 +353,8 @@ mod tests {
         assert_eq!(
             v.matches("if (-f /var/lib/ferrum/apps/ledger/maintenance) { return 503; }")
                 .count(),
-            1,
-            "the :80 block only redirects once TLS is on, so the page is served from :443"
+            2,
+            "both blocks serve the app once TLS is on"
         );
         assert!(v.contains("error_page 503 @maintenance;"));
         assert!(v.contains("add_header Retry-After 10 always;"));
@@ -460,6 +465,24 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_serves_the_app_instead_of_redirecting_when_cloudflare_took_the_https() {
+        let v = render_vhost(&app("ledger"), &tls(&["ledger.example.com"]));
+        let plain = block(&v, "listen 80;", "ledger.example.com");
+        let guard = plain
+            .find("if ($ferrum_to_https) {\n        return 301 https://$host$request_uri;\n    }")
+            .unwrap_or_else(|| panic!("{plain}"));
+        let served = plain.find("proxy_pass http://127.0.0.1:").unwrap();
+        assert!(guard < served, "{plain}");
+        assert!(plain.contains("location /.well-known/acme-challenge/"));
+        assert!(!v.contains("location / {\n        return 301"), "{v}");
+        assert!(!v.contains("X-Forwarded-Proto $scheme"), "{v}");
+        assert!(
+            block(&v, "listen 443 ssl;", "ledger.example.com")
+                .contains("proxy_set_header X-Forwarded-Proto $ferrum_scheme;")
+        );
+    }
+
+    #[test]
     fn a_folder_process_serves_current_output_dir_with_a_spa_fallback() {
         let mut a = app("docs");
         a.processes = vec![folder("web", "dist")];
@@ -475,7 +498,8 @@ mod tests {
         a.processes = vec![folder("web", "dist")];
         let v = render_vhost(&a, &tls(&["docs.example.com"]));
         let line = "    disable_symlinks if_not_owner from=/var/lib/ferrum/apps/docs/current;\n";
-        assert_eq!(v.matches(line).count(), 1, "{v}");
+        assert_eq!(v.matches(line).count(), 2, "{v}");
+        assert!(block(&v, "listen 80;", "docs.example.com").contains(line));
         assert!(block(&v, "listen 443 ssl;", "docs.example.com").contains(line));
         assert!(
             render_vhost(&app("ledger"), &[]).contains(
@@ -549,9 +573,9 @@ mod tests {
     fn the_app_s_upload_limit_is_its_server_level_client_max_body_size() {
         let mut a = ledger_with_www();
         a.upload_limit = "600m".into();
-        for (with_tls, listen) in [
-            (tls(&[]), "listen 80;"),
-            (tls(&["ledger.example.com"]), "listen 443 ssl;"),
+        for (with_tls, listen, blocks) in [
+            (tls(&[]), "listen 80;", 1),
+            (tls(&["ledger.example.com"]), "listen 443 ssl;", 2),
         ] {
             let v = render_vhost(&a, &with_tls);
             let served = block(&v, listen, "ledger.example.com");
@@ -560,7 +584,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{served}"));
             let include = served.find("    include ").unwrap();
             assert!(limit < include, "before the app's own directives: {served}");
-            assert_eq!(v.matches("client_max_body_size").count(), 1, "{v}");
+            assert_eq!(v.matches("client_max_body_size").count(), blocks, "{v}");
             assert!(!v.contains("64m"), "{v}");
         }
     }

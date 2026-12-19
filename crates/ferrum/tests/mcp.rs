@@ -708,6 +708,36 @@ async fn add_domain_refuses_the_panel_s_own_hostname() {
 }
 
 #[tokio::test]
+async fn adding_a_name_again_keeps_the_dns_provider_it_is_proven_through() {
+    let (h, cookie) = signed_in().await;
+    h.create_app("ledger", &cookie).await;
+    sqlx::query("INSERT INTO dns_providers (id, name, kind, credentials) VALUES ('cf', 'Cloudflare', 'cloudflare', 'sealed')")
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE app_domains SET dns_provider_id = 'cf' WHERE domain = 'ledger.example.com'",
+    )
+    .execute(&h.db.pool)
+    .await
+    .unwrap();
+    let token = h.machine_token(false).await;
+    let added = call(
+        &h,
+        &token,
+        "add_domain",
+        json!({ "slug": "ledger", "domain": "ledger.example.com", "process": "web" }),
+    )
+    .await;
+    assert!(added["isError"] != true, "{added}");
+    let shown = call(&h, &token, "get_app", json!({ "slug": "ledger" })).await;
+    assert_eq!(
+        shown["structuredContent"]["domains"][0]["dns_provider_id"],
+        "cf"
+    );
+}
+
+#[tokio::test]
 async fn edit_nginx_directives_refuses_a_directive_that_reaches_the_host() {
     let (h, cookie) = signed_in().await;
     h.create_app("ledger", &cookie).await;
