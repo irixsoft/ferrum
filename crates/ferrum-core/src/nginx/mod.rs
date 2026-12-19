@@ -2,7 +2,7 @@ pub mod custom;
 
 use crate::{ACME_ROOT, SOCKET_PATH, acme};
 use ferrum_platform::ubuntu::{NGINX_CONF_DIR, NGINX_UNIT};
-use ferrum_platform::{Platform, PlatformError, ServiceAction};
+use ferrum_platform::{KnownRelease, Platform, PlatformError, ServiceAction};
 use std::path::{Path, PathBuf};
 
 const ACME_CONF: &str = include_str!("../../../../packaging/nginx-acme.conf");
@@ -18,11 +18,17 @@ pub fn panel_conf_path() -> PathBuf {
     Path::new(NGINX_CONF_DIR).join("ferrum-panel.conf")
 }
 
-pub fn install(platform: &dyn Platform, codename: &str) -> Result<(), PlatformError> {
+pub fn install(
+    platform: &dyn Platform,
+    release: &'static KnownRelease,
+) -> Result<(), PlatformError> {
     platform.add_apt_repo(
         "nginx",
         REPO_KEY_URL,
-        &format!("https://nginx.org/packages/ubuntu {codename} nginx"),
+        &format!(
+            "https://nginx.org/packages/ubuntu {} nginx",
+            release.codename
+        ),
     )?;
     platform.install_packages(&["nginx"])?;
     platform.write_file(&acme_conf_path(), ACME_CONF, 0o644)?;
@@ -97,13 +103,17 @@ pub fn replace_and_reload(
 mod tests {
     use super::*;
     use crate::ACME_WEBROOT;
-    use ferrum_platform::FakePlatform;
+    use ferrum_platform::{FakePlatform, known_release};
     use std::path::Path;
+
+    fn release(codename: &str) -> &'static KnownRelease {
+        known_release(codename).unwrap()
+    }
 
     #[test]
     fn install_adds_upstream_repo_before_installing() {
         let p = FakePlatform::new();
-        install(&p, "noble").unwrap();
+        install(&p, release("noble")).unwrap();
         let calls = p.calls();
         let repo = calls
             .iter()
@@ -119,7 +129,7 @@ mod tests {
     #[test]
     fn install_uses_the_resolute_nginx_suite_on_ubuntu_2604() {
         let p = FakePlatform::new();
-        install(&p, "resolute").unwrap();
+        install(&p, release("resolute")).unwrap();
         assert!(p.calls().contains(
             &"add_apt_repo nginx https://nginx.org/keys/nginx_signing.key https://nginx.org/packages/ubuntu resolute nginx"
                 .to_string()
@@ -129,7 +139,7 @@ mod tests {
     #[test]
     fn install_serves_challenges_before_nginx_starts() {
         let p = FakePlatform::new();
-        install(&p, "noble").unwrap();
+        install(&p, release("noble")).unwrap();
         let calls = p.calls();
         let conf = calls
             .iter()

@@ -11,6 +11,7 @@ use ferrum_core::deploy::{self, Outcome, maintenance, releases};
 use ferrum_core::detect::{self, DetectError, Detected};
 use ferrum_core::manifest::{self, FileRecord, TOML_NAME};
 use ferrum_core::redis::{self, RedisError};
+use ferrum_core::release::ReleaseError;
 use ferrum_core::runtime::toolchain;
 use ferrum_core::{certs, github, metrics, postgres};
 use ferrum_platform::ServiceAction;
@@ -205,8 +206,12 @@ async fn create(
         new.file_record = record_at_tag(&app, &new).await;
     }
 
-    let preexisting = packages::install(app.platform.as_ref(), &new.packages)
-        .map_err(|e| ApiError::bad_request(format!("Installing packages failed: {e}")))?;
+    let preexisting = packages::install(app.platform.as_ref(), &app.gate, &new.packages)
+        .await
+        .map_err(|e| match e.downcast_ref::<ReleaseError>() {
+            Some(_) => ApiError::conflict(e.to_string()),
+            None => ApiError::bad_request(format!("Installing packages failed: {e}")),
+        })?;
 
     let slug = new.slug.clone();
     let created = apps::create(&app.db, new).await.map_err(app_error)?;
@@ -488,8 +493,11 @@ async fn request_redis(
         serde_json::from_str(&body).map_err(|e| ApiError::bad_request(e.to_string()))?
     };
     let maxmemory_mb = request.maxmemory_mb.unwrap_or(redis::DEFAULT_MAXMEMORY_MB);
-    redis::ensure_installed(app.platform.as_ref(), &app.codename)
-        .map_err(|e| ApiError::bad_request(format!("Installing Redis failed: {e}")))?;
+    {
+        let (_apt, release) = app.gate.apt().await?;
+        redis::ensure_installed(app.platform.as_ref(), release)
+            .map_err(|e| ApiError::bad_request(format!("Installing Redis failed: {e}")))?;
+    }
     let instance = redis::request(&app.db, app.platform.as_ref(), &found, maxmemory_mb)
         .await
         .map_err(|e| match e.downcast_ref::<RedisError>() {
@@ -561,8 +569,12 @@ pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> Ap
             .filter(|p| detect::valid_package(p))
             .cloned()
             .collect();
-        preexisting = packages::install(app.platform.as_ref(), &wanted)
-            .map_err(|e| ApiError::bad_request(format!("Installing packages failed: {e}")))?;
+        preexisting = packages::install(app.platform.as_ref(), &app.gate, &wanted)
+            .await
+            .map_err(|e| match e.downcast_ref::<ReleaseError>() {
+                Some(_) => ApiError::conflict(e.to_string()),
+                None => ApiError::bad_request(format!("Installing packages failed: {e}")),
+            })?;
         let gone: Vec<String> = current
             .packages
             .iter()
@@ -570,7 +582,11 @@ pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> Ap
             .cloned()
             .collect();
         if !gone.is_empty() {
-            dropped = Some(packages::removal(&app.db, &current, &gone).await?);
+            let removal = packages::removal(&app.db, &current, &gone).await?;
+            if !removal.removable.is_empty() {
+                app.gate.known()?;
+            }
+            dropped = Some(removal);
         }
     }
     let updated = apps::update(&app.db, slug, changes)
@@ -584,9 +600,12 @@ pub(crate) async fn apply(app: &AppState, slug: &str, changes: AppChanges) -> Ap
         .collect();
     packages::record(&app.db, &added, &preexisting).await?;
     if let Some(removal) = &dropped {
-        packages::uninstall(&app.db, app.platform.as_ref(), removal)
+        packages::uninstall(&app.db, app.platform.as_ref(), &app.gate, removal)
             .await
-            .map_err(|e| ApiError::bad_request(format!("Uninstalling packages failed: {e:#}")))?;
+            .map_err(|e| match e.downcast_ref::<ReleaseError>() {
+                Some(_) => ApiError::conflict(e.to_string()),
+                None => ApiError::bad_request(format!("Uninstalling packages failed: {e:#}")),
+            })?;
         tracing::info!(app = slug, ?removal, "packages dropped from the app");
     }
     provision::reprovision(&app.db, app.platform.as_ref(), &updated)
@@ -611,18 +630,25 @@ async fn remove(
         ));
     }
     let removal = match body.uninstall {
-        true => Some(packages::removal(&app.db, &found, &found.packages).await?),
+        true => {
+            let removal = packages::removal(&app.db, &found, &found.packages).await?;
+            if !removal.removable.is_empty() {
+                app.gate.known()?;
+            }
+            Some(removal)
+        }
         false => None,
     };
     provision::deprovision(&app.db, app.platform.as_ref(), &found).await?;
     apps::delete(&app.db, &slug).await?;
     if let Some(removal) = &removal {
-        packages::uninstall(&app.db, app.platform.as_ref(), removal)
+        packages::uninstall(&app.db, app.platform.as_ref(), &app.gate, removal)
             .await
-            .map_err(|e| {
-                ApiError::bad_request(format!(
+            .map_err(|e| match e.downcast_ref::<ReleaseError>() {
+                Some(_) => ApiError::conflict(e.to_string()),
+                None => ApiError::bad_request(format!(
                     "The app is gone, but uninstalling its packages failed: {e:#}"
-                ))
+                )),
             })?;
     }
     Ok(StatusCode::NO_CONTENT)

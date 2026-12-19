@@ -101,6 +101,7 @@ async fn install(
             "{version} is not a full {kind} version."
         )));
     }
+    app.gate.known()?;
     if toolchain::present(&app.db, &app.toolchains, runtime, &version).await? {
         return Err(ApiError::conflict(format!(
             "{} {version} is already installed.",
@@ -117,6 +118,7 @@ async fn install(
             app.platform.as_ref(),
             &app.http,
             &app.toolchains,
+            &app.gate,
             runtime,
             &version,
             target,

@@ -1,5 +1,6 @@
 use super::{ArchiveFormat, Mirrors, Runtime, RuntimeKind, Source, Target, by_kind, node};
 use crate::apps::App;
+use crate::release::Gate;
 use crate::state::State;
 use crate::time;
 use anyhow::{Context, bail};
@@ -238,6 +239,7 @@ pub async fn ensure(
     platform: &dyn Platform,
     http: &reqwest::Client,
     store: &Store,
+    gate: &Gate,
     runtime: &dyn Runtime,
     version: &str,
     target: Target,
@@ -249,13 +251,15 @@ pub async fn ensure(
         bail!("{version} is not a version {kind} can install");
     }
     let _held = lock(kind, version).await;
-    let _installing = Installing::start(kind, version);
     let dir = store.dir(kind, version);
     if present(state, store, runtime, version).await? {
+        let _installing = Installing::start(kind, version);
         complete(platform, http, runtime, &dir, mirrors, &mut progress).await?;
         progress(Progress::Ready);
         return Ok(dir);
     }
+    let (_apt, _) = gate.apt().await?;
+    let _installing = Installing::start(kind, version);
 
     let partial = store.partial(kind, version);
     let source = runtime
@@ -432,6 +436,7 @@ mod tests {
     use super::*;
     use crate::detect::RepoTree;
     use crate::github::tests::state;
+    use crate::release::noble_gate;
     use crate::runtime::{Detection, Phase, bun::Bun, node};
     use ferrum_platform::{Arch, FakePlatform};
     use std::sync::Arc;
@@ -532,11 +537,13 @@ mod tests {
             .unwrap();
 
         let http = crate::http::client();
+        let gate = noble_gate();
         ensure(
             &state,
             &platform,
             &http,
             &store,
+            &gate,
             &node::Node,
             "26.0.0",
             target(),
@@ -566,12 +573,14 @@ mod tests {
         let platform = FakePlatform::new();
         let http = crate::http::client();
         let mirrors = downloads.mirrors();
+        let gate = noble_gate();
 
         let first = ensure(
             &state,
             &platform,
             &http,
             &store,
+            &gate,
             &node::Node,
             "22.11.0",
             target(),
@@ -585,6 +594,7 @@ mod tests {
             &platform,
             &http,
             &store,
+            &gate,
             &node::Node,
             "22.11.0",
             target(),
@@ -624,6 +634,7 @@ mod tests {
             &platform,
             &crate::http::client(),
             &store,
+            &noble_gate(),
             &node::Node,
             "22.11.0",
             target(),
@@ -651,6 +662,7 @@ mod tests {
             &FakePlatform::new(),
             &crate::http::client(),
             &store,
+            &noble_gate(),
             &node::Node,
             "22.11.0",
             target(),
@@ -686,6 +698,7 @@ mod tests {
             &FakePlatform::new(),
             &crate::http::client(),
             &store,
+            &noble_gate(),
             &node::Node,
             "22",
             target(),
@@ -732,6 +745,7 @@ mod tests {
             &FakePlatform::new(),
             &crate::http::client(),
             &store,
+            &noble_gate(),
             &WrongBinary,
             "1.0.0",
             target(),
@@ -785,6 +799,7 @@ mod tests {
             &platform,
             &crate::http::client(),
             &store,
+            &noble_gate(),
             &Linked,
             "1.0.0",
             target(),
@@ -816,12 +831,14 @@ mod tests {
         let platform = FakePlatform::new();
         let http = crate::http::client();
         let mirrors = downloads.mirrors();
+        let gate = noble_gate();
         let install = || {
             ensure(
                 &state,
                 &platform,
                 &http,
                 &store,
+                &gate,
                 &Linked,
                 "1.4.5",
                 target(),
@@ -860,6 +877,7 @@ mod tests {
             &FakePlatform::new(),
             &crate::http::client(),
             &store,
+            &noble_gate(),
             &Linked,
             "7.0.1",
             target(),
@@ -924,6 +942,7 @@ mod tests {
             &platform,
             &crate::http::client(),
             &store,
+            &noble_gate(),
             &crate::runtime::dotnet::Dotnet,
             "9.0",
             target(),

@@ -219,6 +219,7 @@ mod tests {
             Api::at("http://127.0.0.1:1").with_fixed_token("ghs_fixed"),
             crate::http::client(),
             Store::at("/var/lib/ferrum/runtimes"),
+            crate::release::noble_gate(),
         )
     }
 
