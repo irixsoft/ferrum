@@ -2,10 +2,11 @@ use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::AppState;
 use axum::extract::{Path, Query, State as Extract};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::{Json, Router, routing::get};
 use ferrum_core::apps;
-use ferrum_core::runtime::toolchain::{self, Progress, Toolchain};
+use ferrum_core::runtime::toolchain::{self, Progress, Removal, Toolchain};
 use ferrum_core::runtime::{self, RuntimeKind, Target, bun, dotnet, node};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -16,7 +17,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/runtimes/{kind}/resolve", get(resolve))
         .route(
             "/api/runtimes/{kind}/{version}",
-            axum::routing::post(install),
+            axum::routing::post(install).delete(remove),
         )
 }
 
@@ -31,6 +32,7 @@ struct Installed {
     #[serde(flatten)]
     toolchain: Toolchain,
     used_by: Vec<String>,
+    in_use: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -50,18 +52,25 @@ fn kind(name: &str) -> ApiResult<RuntimeKind> {
 
 async fn list(Extract(app): Extract<AppState>, _: Caller) -> ApiResult<Json<Runtimes>> {
     let apps = apps::list(&app.db).await?;
-    let installed = toolchain::installed(&app.db)
-        .await?
-        .into_iter()
-        .map(|toolchain| Installed {
+    let mut installed = Vec::new();
+    for toolchain in toolchain::installed(&app.db).await? {
+        let reasons = toolchain::in_use(
+            &app.db,
+            app.platform.as_ref(),
+            toolchain.kind,
+            &toolchain.version,
+        )
+        .await?;
+        installed.push(Installed {
             used_by: apps
                 .iter()
                 .filter(|a| a.toolchain == toolchain.kind && a.runtime_version == toolchain.version)
                 .map(|a| a.slug.clone())
                 .collect(),
+            in_use: reasons.iter().map(ToString::to_string).collect(),
             toolchain,
-        })
-        .collect();
+        });
+    }
     Ok(Json(Runtimes {
         installed,
         dotnet_channels: dotnet::CHANNELS.to_vec(),
@@ -137,6 +146,37 @@ async fn install(
     });
 
     Ok(Sse::new(UnboundedReceiverStream::new(rx)))
+}
+
+async fn remove(
+    Extract(app): Extract<AppState>,
+    caller: Caller,
+    Path((name, version)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    caller.person()?;
+    let kind = kind(&name)?;
+    match toolchain::remove(
+        &app.db,
+        app.platform.as_ref(),
+        &app.toolchains,
+        kind,
+        &version,
+    )
+    .await?
+    {
+        Removal::Removed => Ok(StatusCode::NO_CONTENT),
+        Removal::NotInstalled => Err(ApiError::not_found(format!(
+            "{} {version} is not installed.",
+            kind.label()
+        ))),
+        Removal::InUse(reasons) => Err(ApiError::conflict(
+            reasons
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )),
+    }
 }
 
 fn event(progress: &Progress) -> Result<Event, std::convert::Infallible> {
