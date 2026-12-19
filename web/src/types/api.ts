@@ -335,6 +335,7 @@ export interface InstalledToolchain {
   size_bytes: number;
   installed_at: string;
   used_by: string[];
+  in_use: string[];
 }
 
 export interface Runtimes {

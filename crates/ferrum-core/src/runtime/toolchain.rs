@@ -1,12 +1,13 @@
 use super::{ArchiveFormat, Mirrors, Runtime, RuntimeKind, Source, Target, by_kind, node};
-use crate::apps::App;
+use crate::apps::{self, App, unit::unit_path};
 use crate::release::Gate;
 use crate::state::State;
-use crate::time;
+use crate::{deploy, time};
 use anyhow::{Context, bail};
 use ferrum_platform::Platform;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::OwnedMutexGuard;
@@ -150,6 +151,120 @@ pub async fn find(
         .await?
         .into_iter()
         .find(|t| t.kind == kind && t.version == version))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InUse {
+    Apps(Vec<String>),
+    OnPath { app: String, command: String },
+    DeployRunning,
+    Installing { runtime: String, version: String },
+}
+
+impl fmt::Display for InUse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Apps(apps) => write!(f, "In use by {}", apps.join(", ")),
+            Self::OnPath { app, command } => write!(f, "On PATH for {app}'s {command} commands"),
+            Self::DeployRunning => f.write_str("A deploy is running"),
+            Self::Installing { runtime, version } => write!(f, "{runtime} {version} is installing"),
+        }
+    }
+}
+
+/// Why the version cannot be removed now; units count with the version Ferrum last wrote into them.
+pub async fn in_use(
+    state: &State,
+    platform: &dyn Platform,
+    kind: RuntimeKind,
+    version: &str,
+) -> anyhow::Result<Vec<InUse>> {
+    let dir = Store::default().dir(kind, version);
+    let mut using = BTreeSet::new();
+    let mut on_path = BTreeSet::new();
+    for app in apps::list(state).await? {
+        if app.toolchain == kind && app.runtime_version == version {
+            using.insert(app.slug.clone());
+        }
+        for process in app.command_processes() {
+            let unit = platform.read_file(&unit_path(&app.slug, &process.name))?;
+            if !unit.is_some_and(|u| names_dir(&u, &dir)) {
+                continue;
+            }
+            if app.toolchain == kind {
+                using.insert(app.slug.clone());
+            } else {
+                on_path.insert(app.slug.clone());
+            }
+        }
+    }
+
+    let mut reasons = Vec::new();
+    if !using.is_empty() {
+        reasons.push(InUse::Apps(using.into_iter().collect()));
+    }
+    reasons.extend(on_path.into_iter().map(|app| InUse::OnPath {
+        app,
+        command: kind.as_str().to_string(),
+    }));
+    if deploy::running(state).await?.is_some() {
+        reasons.push(InUse::DeployRunning);
+    }
+    let mut installs = installing();
+    installs.sort_by_key(|(kind, version)| (kind.as_str(), version.clone()));
+    reasons.extend(
+        installs
+            .into_iter()
+            .map(|(kind, version)| InUse::Installing {
+                runtime: kind.label().to_string(),
+                version,
+            }),
+    );
+    Ok(reasons)
+}
+
+fn names_dir(unit: &str, dir: &Path) -> bool {
+    let dir = dir.to_string_lossy();
+    unit.match_indices(dir.as_ref()).any(|(at, _)| {
+        unit[at + dir.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| matches!(c, '/' | ':' | '\n' | ' ' | '"' | '\''))
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    NotInstalled,
+    InUse(Vec<InUse>),
+}
+
+/// Under the version's lock; packages installed beside a runtime, such as .NET's ICU, stay.
+pub async fn remove(
+    state: &State,
+    platform: &dyn Platform,
+    store: &Store,
+    kind: RuntimeKind,
+    version: &str,
+) -> anyhow::Result<Removal> {
+    let _held = lock(kind, version).await;
+    if find(state, kind, version).await?.is_none() {
+        return Ok(Removal::NotInstalled);
+    }
+    let reasons = in_use(state, platform, kind, version).await?;
+    if !reasons.is_empty() {
+        return Ok(Removal::InUse(reasons));
+    }
+    platform.remove_tree(&store.dir(kind, version))?;
+    sqlx::query!(
+        "DELETE FROM toolchains WHERE kind = ? AND version = ?",
+        kind,
+        version
+    )
+    .execute(&state.pool)
+    .await?;
+    Ok(Removal::Removed)
 }
 
 /// Adds `extra` to a PATH that starts with the app's own toolchain. Node's directory always
@@ -434,6 +549,8 @@ fn size_of(path: &Path) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apps::provision::write_units;
+    use crate::apps::tests::new_app;
     use crate::detect::RepoTree;
     use crate::github::tests::state;
     use crate::release::noble_gate;
@@ -894,6 +1011,165 @@ mod tests {
         assert!(!installing().contains(&this));
         let _held = lock(RuntimeKind::Bun, "7.0.1").await;
         assert!(!installing().contains(&this));
+    }
+
+    fn settled(reasons: Vec<InUse>) -> Vec<InUse> {
+        reasons
+            .into_iter()
+            .filter(|r| !matches!(r, InUse::Installing { .. }))
+            .collect()
+    }
+
+    async fn recorded(state: &State, kind: RuntimeKind, version: &str) {
+        record(
+            state,
+            kind,
+            version,
+            &Store::default().dir(kind, version),
+            1,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn ledger(state: &State) -> App {
+        crate::apps::create(state, new_app("ledger", &[("/", "main", false)]))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_unit_keeps_the_bun_written_into_it_on_path_after_a_newer_bun_installs() {
+        let (_dir, state) = state().await;
+        let platform = FakePlatform::new();
+        recorded(&state, RuntimeKind::Bun, "1.4.5").await;
+        let app = ledger(&state).await;
+        write_units(&state, &platform, &app).await.unwrap();
+        recorded(&state, RuntimeKind::Bun, "1.4.6").await;
+
+        let reasons = settled(
+            in_use(&state, &platform, RuntimeKind::Bun, "1.4.5")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            reasons,
+            [InUse::OnPath {
+                app: "ledger".into(),
+                command: "bun".into()
+            }]
+        );
+        assert_eq!(reasons[0].to_string(), "On PATH for ledger's bun commands");
+        assert!(
+            settled(
+                in_use(&state, &platform, RuntimeKind::Bun, "1.4.6")
+                    .await
+                    .unwrap()
+            )
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn every_app_configured_with_a_version_is_named() {
+        let (_dir, state) = state().await;
+        for slug in ["tabs-pro", "kampusone"] {
+            crate::apps::create(
+                &state,
+                crate::apps::NewApp {
+                    runtime: RuntimeKind::Bun,
+                    toolchain: RuntimeKind::Bun,
+                    runtime_version: "1.4.5".into(),
+                    ..new_app(slug, &[("/", "main", false)])
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let reasons = settled(
+            in_use(&state, &FakePlatform::new(), RuntimeKind::Bun, "1.4.5")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            reasons,
+            [InUse::Apps(vec!["kampusone".into(), "tabs-pro".into()])]
+        );
+        assert_eq!(reasons[0].to_string(), "In use by kampusone, tabs-pro");
+    }
+
+    #[tokio::test]
+    async fn every_version_is_in_use_while_a_deploy_or_an_install_runs() {
+        let (_dir, state) = state().await;
+        let platform = FakePlatform::new();
+        let app = ledger(&state).await;
+        let reasons = || in_use(&state, &platform, RuntimeKind::Bun, "1.4.4");
+        assert!(settled(reasons().await.unwrap()).is_empty());
+
+        let d = crate::deploy::create(
+            &state,
+            &app,
+            crate::deploy::Trigger::Manual,
+            "main",
+            &crate::deploy::tests::commit("a3f9c2d4"),
+        )
+        .await
+        .unwrap();
+        crate::deploy::enter(&state, &d.id, crate::deploy::DeployState::Building)
+            .await
+            .unwrap();
+        assert_eq!(settled(reasons().await.unwrap()), [InUse::DeployRunning]);
+        assert_eq!(InUse::DeployRunning.to_string(), "A deploy is running");
+
+        let installing = InUse::Installing {
+            runtime: "Bun".into(),
+            version: "1.3.5".into(),
+        };
+        let started = Installing::start(RuntimeKind::Bun, "1.3.5");
+        assert!(reasons().await.unwrap().contains(&installing));
+        assert_eq!(installing.to_string(), "Bun 1.3.5 is installing");
+        drop(started);
+        assert!(!reasons().await.unwrap().contains(&installing));
+    }
+
+    #[tokio::test]
+    async fn a_version_only_a_kept_release_ran_on_is_not_in_use() {
+        let (_dir, state) = state().await;
+        let platform = FakePlatform::new();
+        recorded(&state, RuntimeKind::Node, "20.18.0").await;
+        let app = ledger(&state).await;
+        let older = App {
+            runtime_version: "20.18.0".into(),
+            ..app.clone()
+        };
+        crate::deploy::releases::record(&state, &older, Path::new("/r/old"), "v1", "a1", None)
+            .await
+            .unwrap();
+        let current =
+            crate::deploy::releases::record(&state, &app, Path::new("/r/new"), "v2", "b2", None)
+                .await
+                .unwrap();
+        crate::deploy::releases::set_current(&state, &app.id, Some(&current.id))
+            .await
+            .unwrap();
+        write_units(&state, &platform, &app).await.unwrap();
+
+        assert!(
+            settled(
+                in_use(&state, &platform, RuntimeKind::Node, "20.18.0")
+                    .await
+                    .unwrap()
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            settled(
+                in_use(&state, &platform, RuntimeKind::Node, "22.11.0")
+                    .await
+                    .unwrap()
+            ),
+            [InUse::Apps(vec!["ledger".into()])]
+        );
     }
 
     #[tokio::test]

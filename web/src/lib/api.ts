@@ -25,6 +25,7 @@ import type {
   GithubStatus,
   GithubTag,
   HostStatus,
+  InstalledToolchain,
   LogLine,
   LogSource,
   Me,
@@ -866,6 +867,16 @@ export async function resolveVersion(kind: Toolchain, wanted: string | null): Pr
   const query = wanted ? `?version=${encodeURIComponent(wanted)}` : "";
   const { version } = await request<{ version: string }>(`/runtimes/${kind}/resolve${query}`);
   return version;
+}
+
+/** Any answer re-reads the list: a stale row's 404 drops it, a 409 brings its reasons. */
+export function useRemoveRuntime() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ kind, version }: Pick<InstalledToolchain, "kind" | "version">) =>
+      request<void>(`/runtimes/${kind}/${version}`, { method: "DELETE" }),
+    onSettled: () => client.invalidateQueries({ queryKey: keys.runtimes }),
+  });
 }
 
 /** The install streams progress over SSE, and `EventSource` cannot POST. */
