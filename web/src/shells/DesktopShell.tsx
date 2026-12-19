@@ -5,6 +5,7 @@ import { Wordmark } from "@/components/Brand";
 import { Bell } from "@/components/Bell";
 import { PushOffer } from "@/components/PushOffer";
 import { ConnectionBanner } from "@/components/ConnectionBanner";
+import { ReleaseBanner } from "@/components/ReleaseBanner";
 import { UpdateBanner } from "@/components/UpdateBanner";
 import { DeployRail } from "@/components/DeployLadder";
 import { RailButton } from "@/components/ui/RailButton";
@@ -31,6 +32,7 @@ export function DesktopShell({ children }: { children: ReactNode }) {
     <div className="h-dvh bg-shell p-3">
       <div className="h-full rounded-shell bg-canvas overflow-hidden flex flex-col">
         <ConnectionBanner />
+        <ReleaseBanner />
         <UpdateBanner />
         <header className="h-20 shrink-0 flex items-center gap-4 px-8">
           <Link to="/" className="text-ink shrink-0" aria-label="Ferrum, dashboard">

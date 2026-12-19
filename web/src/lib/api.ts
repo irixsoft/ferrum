@@ -670,6 +670,10 @@ export function useHideChecklist() {
   );
 }
 
+export function useHideUpgradeNotice() {
+  return useInvalidating(keys.host, () => request<void>("/host/upgrade-notice/hide", { method: "POST" }));
+}
+
 export const useEnableFirewall = () => hardening("firewall");
 export const useEnableFail2ban = () => hardening("fail2ban");
 export const useEnableUpdates = () => hardening("updates");

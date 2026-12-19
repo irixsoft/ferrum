@@ -389,7 +389,8 @@ export type EventKind =
   | "package_dropped"
   | "port_removed"
   | "role_kept"
-  | "processes_changed";
+  | "processes_changed"
+  | "ubuntu_upgrade";
 
 export interface FerrumEvent {
   id: string;
@@ -402,7 +403,7 @@ export interface FerrumEvent {
   read_at: string | null;
 }
 
-export type PushPref = "deploy_failed" | "deploy_live" | "broke" | "update";
+export type PushPref = "deploy_failed" | "deploy_live" | "broke" | "update" | "ubuntu_upgrade";
 
 export interface PushPrefs {
   enabled: Record<PushPref, boolean>;
@@ -519,7 +520,16 @@ export interface HostStatus {
   /** Certificates come from Let's Encrypt's staging directory, which browsers do not trust. */
   certificates_staging: boolean;
   checklist_hidden: boolean;
+  release: HostRelease;
   services: ServiceStatus[];
+}
+
+export interface HostRelease {
+  version: string;
+  codename: string;
+  known: boolean;
+  banner: string | null;
+  upgrade_notice: boolean;
 }
 
 export interface MetricSeries {

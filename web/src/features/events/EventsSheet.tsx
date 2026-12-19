@@ -16,6 +16,7 @@ const TITLES: Record<EventKind, string> = {
   port_removed: "Route removed",
   role_kept: "Role kept",
   processes_changed: "Processes changed",
+  ubuntu_upgrade: "Ubuntu upgrade",
 };
 
 export function EventsSheet({

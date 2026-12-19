@@ -5,6 +5,7 @@ import { Mark } from "@/components/Brand";
 import { Bell } from "@/components/Bell";
 import { PushOffer } from "@/components/PushOffer";
 import { ConnectionBanner } from "@/components/ConnectionBanner";
+import { ReleaseBanner } from "@/components/ReleaseBanner";
 import { UpdateBanner } from "@/components/UpdateBanner";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { DeployRail } from "@/components/DeployLadder";
@@ -31,6 +32,7 @@ export function MobileShell({ children }: { children: ReactNode }) {
     <div className="min-h-dvh flex flex-col bg-canvas">
       <header className="sticky top-0 z-40 bg-canvas/90 backdrop-blur border-b border-line pt-safe">
         <ConnectionBanner />
+        <ReleaseBanner />
         <UpdateBanner />
         <div className="h-13 flex items-center gap-2 px-4">
           {isDetail ? (
