@@ -32,6 +32,19 @@ async fn signed_in_unknown_release(github_base: &str, downloads_base: &str) -> (
 }
 
 #[tokio::test]
+async fn the_host_status_carries_the_banner_sentence_on_an_unknown_release() {
+    let (h, cookie) = signed_in_unknown_release(NO_GITHUB, NO_GITHUB).await;
+    let host = h.get_with_cookie("/api/host", &cookie).await;
+    assert_eq!(host.status, StatusCode::OK, "{}", host.json);
+    let release = &host.json["release"];
+    assert_eq!(release["version"], UNKNOWN_VERSION);
+    assert_eq!(release["codename"], "questing");
+    assert_eq!(release["known"], false);
+    assert_eq!(release["banner"], banner_sentence(UNKNOWN_VERSION));
+    assert_eq!(release["upgrade_notice"], false);
+}
+
+#[tokio::test]
 async fn installs_and_hardening_switches_answer_conflict_with_the_banner_sentence_and_touch_nothing()
  {
     let downloads = StubDownloads::start().await;

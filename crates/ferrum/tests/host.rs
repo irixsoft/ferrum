@@ -1,8 +1,52 @@
 mod support;
 
 use axum::http::StatusCode;
-use ferrum_platform::CgroupStats;
-use support::{HOSTNAME, signed_in};
+use ferrum_core::release::{Gate, HostRelease};
+use ferrum_core::setup;
+use ferrum_platform::{CgroupStats, known_release};
+use support::{HOSTNAME, NO_GITHUB, harness_with_gate, signed_in, soft_passkey};
+
+#[tokio::test]
+async fn the_upgrade_notice_shows_on_noble_until_hidden_and_never_on_resolute() {
+    let (h, cookie) = signed_in().await;
+    let host = h.get_with_cookie("/api/host", &cookie).await;
+    assert_eq!(host.json["release"]["version"], "24.04", "{}", host.json);
+    assert_eq!(host.json["release"]["codename"], "noble");
+    assert_eq!(host.json["release"]["known"], true);
+    assert_eq!(host.json["release"]["banner"], serde_json::Value::Null);
+    assert_eq!(host.json["release"]["upgrade_notice"], true);
+
+    let token = h.machine_token(false).await;
+    let hidden = h
+        .post_with_bearer("/api/host/upgrade-notice/hide", "", &token)
+        .await;
+    assert_eq!(hidden.status, StatusCode::NO_CONTENT, "{}", hidden.json);
+    for _ in 0..2 {
+        let read = h.get_with_cookie("/api/host", &cookie).await;
+        assert_eq!(read.json["release"]["upgrade_notice"], false);
+    }
+    assert_eq!(
+        h.get_with_bearer("/api/host", &token).await.json["release"]["upgrade_notice"],
+        false
+    );
+
+    let resolute = Gate::new(HostRelease::from_known(known_release("resolute").unwrap()));
+    let h = harness_with_gate(NO_GITHUB, NO_GITHUB, resolute).await;
+    setup::set_hostname(&h.db, HOSTNAME).await.unwrap();
+    let link = h.enrollment("Saeed").await;
+    let cookie = h
+        .register(&mut soft_passkey(), &link)
+        .await
+        .session_cookie()
+        .unwrap();
+    let host = h.get_with_cookie("/api/host", &cookie).await;
+    assert_eq!(
+        host.json["release"]["codename"], "resolute",
+        "{}",
+        host.json
+    );
+    assert_eq!(host.json["release"]["upgrade_notice"], false);
+}
 
 #[tokio::test]
 async fn the_host_card_reads_the_box_and_says_what_is_not_there_yet() {

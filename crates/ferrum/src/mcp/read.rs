@@ -233,9 +233,13 @@ impl Ferrum {
         finish(
             async {
                 let build = crate::routes::version::build();
-                let host =
-                    ferrum_core::host::status(&self.state.db, self.state.platform.as_ref(), &build)
-                        .await?;
+                let host = ferrum_core::host::status(
+                    &self.state.db,
+                    self.state.platform.as_ref(),
+                    &build,
+                    self.state.gate.release(),
+                )
+                .await?;
                 let mut value = serde_json::to_value(host).map_err(anyhow::Error::from)?;
                 match crate::routes::security::view(&self.state).await {
                     Ok(security) => {

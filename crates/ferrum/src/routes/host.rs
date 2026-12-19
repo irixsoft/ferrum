@@ -2,7 +2,11 @@ use crate::auth::Caller;
 use crate::routes::error::{ApiError, ApiResult};
 use crate::server::AppState;
 use axum::extract::{Path, Query, State as Extract};
-use axum::{Json, Router, routing::get};
+use axum::http::StatusCode;
+use axum::{
+    Json, Router,
+    routing::{get, post},
+};
 use ferrum_core::apps::{self, AppError};
 use ferrum_core::host::{self, HostStatus};
 use ferrum_core::metrics::{self, HOST, POINTS};
@@ -16,6 +20,7 @@ const MB: f64 = 1024.0 * 1024.0;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/host", get(status))
+        .route("/api/host/upgrade-notice/hide", post(hide_upgrade_notice))
         .route("/api/metrics", get(host_metrics))
         .route("/api/apps/{slug}/metrics", get(app_metrics))
         .route(
@@ -68,8 +73,13 @@ fn shaped(series: metrics::Series, memory: impl Fn(f64) -> f64) -> Series {
 async fn status(Extract(app): Extract<AppState>, _: Caller) -> ApiResult<Json<HostStatus>> {
     let build = crate::routes::version::build();
     Ok(Json(
-        host::status(&app.db, app.platform.as_ref(), &build).await?,
+        host::status(&app.db, app.platform.as_ref(), &build, app.gate.release()).await?,
     ))
+}
+
+async fn hide_upgrade_notice(Extract(app): Extract<AppState>, _: Caller) -> ApiResult<StatusCode> {
+    host::hide_upgrade_notice(&app.db).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn host_metrics(

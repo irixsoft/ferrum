@@ -1,11 +1,13 @@
 import { useState } from "react";
-import { ApiError, useEnableUpdates, useHost, useMetrics, useSecurity } from "@/lib/api";
+import { Link } from "@tanstack/react-router";
+import { ApiError, useEnableUpdates, useHideUpgradeNotice, useHost, useMetrics, useSecurity } from "@/lib/api";
 import type { JobStatus, Security } from "@/types/api";
 import { PageTitle } from "@/components/PageTitle";
 import { EnableButton, enableFailure } from "@/components/EnableButton";
 import { ChartKey, MetricChart, type Band } from "@/components/MetricChart";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
+import { Button } from "@/components/ui/Button";
 import { Meter } from "@/components/ui/Meter";
 import { Segmented } from "@/components/ui/Segmented";
 import { pct, uptime } from "@/lib/utils";
@@ -41,6 +43,12 @@ export function SystemPage() {
       <PageTitle above={`${host.os} · ${host.arch} · up ${uptime(host.uptime_secs)}`} title="System" />
 
       <div className="grid gap-4 lg:grid-cols-12">
+        {host.release.upgrade_notice ? (
+          <div className="lg:col-span-12 min-w-0">
+            <UpgradeNotice />
+          </div>
+        ) : null}
+
         <div className="lg:col-span-8 min-w-0">
           <Card>
             <CardHeader
@@ -119,6 +127,28 @@ export function SystemPage() {
         </div>
       </div>
     </>
+  );
+}
+
+function UpgradeNotice() {
+  const hide = useHideUpgradeNotice();
+  return (
+    <Card>
+      <CardBody className="pt-4 flex flex-wrap items-center gap-x-4 gap-y-3">
+        <p className="min-w-0 flex-1 basis-64 text-[13.5px] text-ink-2 leading-relaxed">
+          <span className="text-ink font-medium">Ubuntu 26.04 LTS is available.</span> Ferrum 0.2.6 supports
+          it; see{" "}
+          <Link to="/help/$topic" params={{ topic: "upgrading-ubuntu" }} className="text-accent hover:underline">
+            Upgrading Ubuntu
+          </Link>{" "}
+          before you run <code className="font-mono text-[12.5px]">do-release-upgrade</code>.
+        </p>
+        {hide.error ? <p className="text-[12.5px] text-fail">{message(hide.error)}</p> : null}
+        <Button size="sm" variant="ghost" disabled={hide.isPending} onClick={() => hide.mutate()}>
+          Hide
+        </Button>
+      </CardBody>
+    </Card>
   );
 }
 
