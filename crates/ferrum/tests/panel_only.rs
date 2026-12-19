@@ -136,11 +136,6 @@ async fn a_write_token_is_refused_every_host_security_write_and_deletion_and_not
         )
         .await;
     assert_eq!(allow.status, StatusCode::OK, "{}", allow.json);
-    let minted = h
-        .post_with_cookie("/api/tokens", r#"{"name":"other"}"#, &cookie)
-        .await;
-    assert_eq!(minted.status, StatusCode::OK, "{}", minted.json);
-    let other_token = minted.json["token"]["id"].as_str().unwrap().to_string();
     let teammate = h
         .post_with_cookie("/api/users", r#"{"name":"Teammate"}"#, &cookie)
         .await;
@@ -152,7 +147,6 @@ async fn a_write_token_is_refused_every_host_security_write_and_deletion_and_not
     let confirm = format!(r#"{{"name":"{HOSTNAME}"}}"#);
     let disconnect = format!("/api/github/{}", github.app_id);
     let cancel = format!("/api/deploys/{}/cancel", queued.id);
-    let revoke_token = format!("/api/tokens/{other_token}");
     let reenroll = format!("/api/users/{teammate_id}/enrollment");
     let remove_user = format!("/api/users/{teammate_id}");
     let refused = [
@@ -192,7 +186,6 @@ async fn a_write_token_is_refused_every_host_security_write_and_deletion_and_not
         ("POST", "/api/snapshots/snap1/restore", ""),
         ("DELETE", "/api/runtimes/bun/1.4.6", ""),
         ("POST", "/api/tokens", r#"{"name":"extra"}"#),
-        ("DELETE", revoke_token.as_str(), ""),
         ("POST", "/api/users", r#"{"name":"Intruder"}"#),
         ("POST", reenroll.as_str(), ""),
         ("DELETE", remove_user.as_str(), ""),

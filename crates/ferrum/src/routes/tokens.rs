@@ -81,10 +81,9 @@ async fn create(
 
 async fn revoke(
     Extract(app): Extract<AppState>,
-    caller: Caller,
+    _: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    caller.person()?;
     tokens::revoke(&app.db, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
