@@ -18,14 +18,19 @@ const TLS: &str = "    ssl_protocols TLSv1.2 TLSv1.3;
     add_header Strict-Transport-Security \"max-age=31536000\" always;
 ";
 
-const HEADERS: &str = "    add_header X-Content-Type-Options \"nosniff\" always;
+fn headers(app: &App) -> String {
+    format!(
+        "    add_header X-Content-Type-Options \"nosniff\" always;
     add_header Referrer-Policy \"strict-origin-when-cross-origin\" always;
 
-    client_max_body_size 64m;
+    client_max_body_size {};
     gzip on;
     gzip_vary on;
     gzip_types text/css text/javascript application/javascript application/json image/svg+xml;
-";
+",
+        app.upload_limit
+    )
+}
 
 const PROXY_TIMEOUT: &str = "3600s";
 const WEBSOCKET_TIMEOUT: &str = "86400s";
@@ -56,10 +61,10 @@ pub fn render_vhost(app: &App, with_tls: &[String]) -> String {
                         "    location / {\n        return 301 https://$host$request_uri;\n    }\n}\n",
                     );
                     out.push_str(&tls_server(&app.slug, name));
-                    out.push_str(HEADERS);
+                    out.push_str(&headers(app));
                     out.push_str(&acme());
                 } else {
-                    out.push_str(HEADERS);
+                    out.push_str(&headers(app));
                 }
                 out.push_str(&body(app, &row.target));
                 out.push_str("}\n");
@@ -538,6 +543,26 @@ mod tests {
                 .count(),
             blocks
         );
+    }
+
+    #[test]
+    fn the_app_s_upload_limit_is_its_server_level_client_max_body_size() {
+        let mut a = ledger_with_www();
+        a.upload_limit = "600m".into();
+        for (with_tls, listen) in [
+            (tls(&[]), "listen 80;"),
+            (tls(&["ledger.example.com"]), "listen 443 ssl;"),
+        ] {
+            let v = render_vhost(&a, &with_tls);
+            let served = block(&v, listen, "ledger.example.com");
+            let limit = served
+                .find("\n    client_max_body_size 600m;\n")
+                .unwrap_or_else(|| panic!("{served}"));
+            let include = served.find("    include ").unwrap();
+            assert!(limit < include, "before the app's own directives: {served}");
+            assert_eq!(v.matches("client_max_body_size").count(), 1, "{v}");
+            assert!(!v.contains("64m"), "{v}");
+        }
     }
 
     #[test]

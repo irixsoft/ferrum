@@ -600,6 +600,7 @@ impl Job {
                 ),
                 routes: Some(before.routes.iter().map(apps::NewRoute::from).collect()),
                 file_record: Some(before.file_record.clone()),
+                upload_limit: Some(before.upload_limit.clone()),
                 ..apps::AppChanges::default()
             },
         )
@@ -1232,6 +1233,9 @@ fn describe_manifest(manifest: &Manifest, applied: &App) -> String {
             tail.push_str(&format!(", {optional} optional"));
         }
     }
+    if let Some(limit) = &manifest.upload_limit {
+        tail.push_str(&format!("; uploads up to {}", limit.display()));
+    }
     if !manifest.states_processes() {
         return format!("{file} read; it names no processes, so the list stays as it is{tail}");
     }
@@ -1405,6 +1409,25 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn the_ferrum_toml_line_names_the_upload_limit_only_when_the_file_sets_it() {
+        let app = crate::apps::tests::app("ledger");
+        let line = |text: &str| {
+            let m = manifest::from_toml(&manifest::parse_toml(text).unwrap()).unwrap();
+            describe_manifest(&m, &app)
+        };
+        let set = line("upload_limit = \"600M\"\n");
+        assert!(set.ends_with("; uploads up to 600 MB"), "{set}");
+        let with_processes =
+            line("upload_limit = \"2G\"\n[processes.web]\nstart = \"bun run start\"\n");
+        assert!(
+            with_processes.ends_with("; uploads up to 2 GB"),
+            "{with_processes}"
+        );
+        let silent = line("build = \"bun run build\"\n");
+        assert!(!silent.contains("uploads"), "{silent}");
     }
 
     #[test]

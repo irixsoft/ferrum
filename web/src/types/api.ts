@@ -170,6 +170,8 @@ export interface App {
   domains: Domain[];
   /** The keys the ferrum.toml Ferrum read last stated; null until a file is first read. */
   file_record: FileRecord | null;
+  /** The largest request body nginx passes on, as nginx writes it, such as `64m`. Set only by a following deploy's ferrum.toml. */
+  upload_limit: string;
   current_release_id: string | null;
   status: AppStatus;
   /** No deploy has ever gone live, so there is no unit to restart. */

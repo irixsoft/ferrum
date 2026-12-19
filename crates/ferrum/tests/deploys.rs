@@ -977,3 +977,107 @@ async fn rolling_back_a_following_app_whose_manifest_states_the_runtime_logs_the
         log.text
     );
 }
+
+const LEDGER_VHOST: &str = "/etc/nginx/conf.d/ferrum-ledger.conf";
+
+async fn upload_limit(h: &Harness, cookie: &str) -> Value {
+    h.get_with_cookie("/api/apps/ledger", cookie).await.json["upload_limit"].clone()
+}
+
+fn vhost_limit(h: &Harness) -> String {
+    let vhost = h.platform.written(LEDGER_VHOST).unwrap();
+    vhost
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("client_max_body_size "))
+        .unwrap_or_else(|| panic!("{vhost}"))
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_following_deploy_takes_the_upload_limit_and_a_file_without_it_brings_back_64m() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    following_bun_app(&h, &cookie).await;
+    assert_eq!(upload_limit(&h, &cookie).await, "64m");
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "upload_limit = \"600M\"\n")]);
+    let done = deploy_ref(&h, &cookie, "0.3.2").await;
+    assert_eq!(upload_limit(&h, &cookie).await, "600m");
+    assert_eq!(
+        file_record(&h, &cookie).await,
+        json!({ "upload_limit": "600m" })
+    );
+    assert_eq!(vhost_limit(&h), "600m;");
+    let id = done["id"].as_str().unwrap();
+    let log = h
+        .stream_with_cookie(&format!("/api/deploys/{id}/log"), &cookie)
+        .await;
+    assert!(
+        log.text.contains(
+            "ferrum.toml read; it names no processes, so the list stays as it is; uploads up to 600 MB"
+        ),
+        "{}",
+        log.text
+    );
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "upload_limit = \"1.5G\"\n")]);
+    let builds = h.platform.calls_matching("run_scoped").len();
+    let (id, outcome) = deploy_ledger(&h, &cookie).await;
+    assert_eq!(outcome, "Failed");
+    let refused = h
+        .get_with_cookie(&format!("/api/deploys/{id}"), &cookie)
+        .await
+        .json;
+    assert_eq!(
+        refused["failure_reason"],
+        "ferrum.toml could not be read: upload_limit must be a size such as 600M or 2G, between 1M and 10G."
+    );
+    assert_eq!(
+        h.platform.calls_matching("run_scoped").len(),
+        builds,
+        "refused before anything is built"
+    );
+    assert_eq!(upload_limit(&h, &cookie).await, "600m");
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "build = \"bun run build\"\n")]);
+    deploy_ref(&h, &cookie, "0.3.3").await;
+    assert_eq!(upload_limit(&h, &cookie).await, "64m");
+    assert_eq!(vhost_limit(&h), "64m;");
+}
+
+#[tokio::test]
+async fn the_upload_limit_changes_only_while_following_and_a_rollback_brings_back_its_tag_s() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    following_bun_app(&h, &cookie).await;
+
+    h.platform
+        .serve_clone(&[("ferrum.toml", "upload_limit = \"2G\"\n")]);
+    let first = deploy_ref(&h, &cookie, "0.3.2").await;
+    let first_release = first["release_id"].as_str().unwrap().to_string();
+    h.platform
+        .serve_clone(&[("ferrum.toml", "upload_limit = \"600M\"\n")]);
+    deploy_ref(&h, &cookie, "0.3.3").await;
+    assert_eq!(upload_limit(&h, &cookie).await, "600m");
+
+    let off = h
+        .patch_with_cookie("/api/apps/ledger", r#"{"follow_repo_file":false}"#, &cookie)
+        .await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.json);
+    assert_eq!(off.json["upload_limit"], "600m");
+    h.platform
+        .serve_clone(&[("ferrum.toml", "upload_limit = \"1G\"\n")]);
+    deploy_ref(&h, &cookie, "0.3.4").await;
+    assert_eq!(upload_limit(&h, &cookie).await, "600m");
+    assert_eq!(vhost_limit(&h), "600m;");
+
+    let on = h
+        .patch_with_cookie("/api/apps/ledger", r#"{"follow_repo_file":true}"#, &cookie)
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.json);
+    let done = rollback_to(&h, &cookie, &first_release).await;
+    assert_eq!(done["outcome"], "Live", "{done}");
+    assert_eq!(upload_limit(&h, &cookie).await, "2g");
+    assert_eq!(vhost_limit(&h), "2g;");
+}

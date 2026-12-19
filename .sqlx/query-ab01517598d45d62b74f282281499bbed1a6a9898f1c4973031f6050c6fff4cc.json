@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", slug AS \"slug!\", name AS \"name!\", repository AS \"repository!\",\n                  git_ref AS \"git_ref!\", root AS \"root!\",\n                  runtime AS \"runtime!: RuntimeKind\", toolchain AS \"toolchain!: RuntimeKind\",\n                  runtime_version AS \"runtime_version!\", install_cmd, build_cmd, migrate_cmd,\n                  startup_budget_secs AS \"startup_budget_secs!\", cpu_percent AS \"cpu_percent!\",\n                  pause_for_migrations AS \"pause_for_migrations!: bool\",\n                  follow_repo_file AS \"follow_repo_file!: bool\", file_record, current_release_id,\n                  created_at AS \"created_at!\", updated_at AS \"updated_at!\"\n           FROM apps ORDER BY name, slug",
+  "query": "SELECT id AS \"id!\", slug AS \"slug!\", name AS \"name!\", repository AS \"repository!\",\n                  git_ref AS \"git_ref!\", root AS \"root!\",\n                  runtime AS \"runtime!: RuntimeKind\", toolchain AS \"toolchain!: RuntimeKind\",\n                  runtime_version AS \"runtime_version!\", install_cmd, build_cmd, migrate_cmd,\n                  startup_budget_secs AS \"startup_budget_secs!\", cpu_percent AS \"cpu_percent!\",\n                  pause_for_migrations AS \"pause_for_migrations!: bool\",\n                  follow_repo_file AS \"follow_repo_file!: bool\", file_record,\n                  upload_limit AS \"upload_limit!\", current_release_id,\n                  created_at AS \"created_at!\", updated_at AS \"updated_at!\"\n           FROM apps ORDER BY name, slug",
   "describe": {
     "columns": [
       {
@@ -89,18 +89,23 @@
         "type_info": "Text"
       },
       {
-        "name": "current_release_id",
+        "name": "upload_limit!",
         "ordinal": 17,
         "type_info": "Text"
       },
       {
-        "name": "created_at!",
+        "name": "current_release_id",
         "ordinal": 18,
         "type_info": "Text"
       },
       {
-        "name": "updated_at!",
+        "name": "created_at!",
         "ordinal": 19,
+        "type_info": "Text"
+      },
+      {
+        "name": "updated_at!",
+        "ordinal": 20,
         "type_info": "Text"
       }
     ],
@@ -125,10 +130,11 @@
       false,
       false,
       true,
+      false,
       true,
       false,
       false
     ]
   },
-  "hash": "88c319f461cfc35b8a6d5970489c0e9d802559357be8afac1c9129848b38c564"
+  "hash": "ab01517598d45d62b74f282281499bbed1a6a9898f1c4973031f6050c6fff4cc"
 }

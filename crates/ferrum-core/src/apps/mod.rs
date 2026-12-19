@@ -9,7 +9,7 @@ pub mod unit;
 pub mod vhost;
 
 use crate::detect;
-use crate::manifest::{self, FileKey, FileRecord, Manifest};
+use crate::manifest::{self, DEFAULT_UPLOAD_LIMIT, FileKey, FileRecord, Manifest};
 use crate::runtime::{self, Commands, RuntimeKind};
 use crate::state::State;
 use crate::time;
@@ -98,6 +98,9 @@ pub struct App {
     pub follow_repo_file: bool,
     /// `None` until Ferrum first reads the app's ferrum.toml.
     pub file_record: Option<FileRecord>,
+    /// The largest request body nginx passes on, as nginx writes it: `64m` until a following
+    /// deploy's file says otherwise.
+    pub upload_limit: String,
     pub processes: Vec<Process>,
     pub routes: Vec<Route>,
     pub packages: Vec<String>,
@@ -224,6 +227,8 @@ pub struct AppChanges {
     /// Written only by Ferrum, with the configuration read from the file.
     #[serde(skip)]
     pub file_record: Option<Option<FileRecord>>,
+    #[serde(skip)]
+    pub upload_limit: Option<String>,
 }
 
 pub fn valid_slug(slug: &str) -> bool {
@@ -582,6 +587,7 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
         Some(record) => record_json(record.as_ref())?,
         None => record_json(current.file_record.as_ref())?,
     };
+    let upload_limit = changes.upload_limit.unwrap_or(current.upload_limit);
     let merged = NewApp {
         slug: current.slug.clone(),
         name: changes.name.unwrap_or(current.name),
@@ -620,7 +626,8 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
         "UPDATE apps SET name = ?, git_ref = ?, root = ?, runtime = ?, toolchain = ?,
                          runtime_version = ?, install_cmd = ?, build_cmd = ?, migrate_cmd = ?,
                          startup_budget_secs = ?, cpu_percent = ?, pause_for_migrations = ?,
-                         follow_repo_file = ?, file_record = ?, updated_at = datetime('now')
+                         follow_repo_file = ?, file_record = ?, upload_limit = ?,
+                         updated_at = datetime('now')
          WHERE id = ?",
         merged.name,
         merged.git_ref,
@@ -636,6 +643,7 @@ pub async fn update(state: &State, slug: &str, changes: AppChanges) -> anyhow::R
         merged.pause_for_migrations,
         merged.follow_repo_file,
         record,
+        upload_limit,
         current.id,
     )
     .execute(&mut *tx)
@@ -751,6 +759,11 @@ pub async fn apply_manifest(
             routes,
             packages,
             file_record: Some(Some(manifest.record.clone())),
+            upload_limit: Some(
+                manifest
+                    .upload_limit
+                    .map_or_else(|| DEFAULT_UPLOAD_LIMIT.to_string(), |l| l.nginx()),
+            ),
             ..AppChanges::default()
         },
     )
@@ -872,7 +885,8 @@ pub async fn list(state: &State) -> anyhow::Result<Vec<App>> {
                   runtime_version AS "runtime_version!", install_cmd, build_cmd, migrate_cmd,
                   startup_budget_secs AS "startup_budget_secs!", cpu_percent AS "cpu_percent!",
                   pause_for_migrations AS "pause_for_migrations!: bool",
-                  follow_repo_file AS "follow_repo_file!: bool", file_record, current_release_id,
+                  follow_repo_file AS "follow_repo_file!: bool", file_record,
+                  upload_limit AS "upload_limit!", current_release_id,
                   created_at AS "created_at!", updated_at AS "updated_at!"
            FROM apps ORDER BY name, slug"#
     )
@@ -910,6 +924,7 @@ pub async fn list(state: &State) -> anyhow::Result<Vec<App>> {
             pause_for_migrations: r.pause_for_migrations,
             follow_repo_file: r.follow_repo_file,
             file_record,
+            upload_limit: r.upload_limit,
             processes,
             routes,
             packages,
@@ -1100,6 +1115,7 @@ pub(crate) mod tests {
             pause_for_migrations: true,
             follow_repo_file: false,
             file_record: None,
+            upload_limit: DEFAULT_UPLOAD_LIMIT.into(),
             processes: vec![process(WEB, 20000)],
             routes: vec![route("/", WEB, false)],
             packages: Vec::new(),

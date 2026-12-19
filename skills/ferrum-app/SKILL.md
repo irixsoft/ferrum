@@ -50,6 +50,7 @@ install = "bun install --frozen-lockfile"
 build = "bun run --filter web build"
 migrate = "bun run db:migrate"        # runs once per deploy, before any process restarts
 packages = ["ffmpeg", "libvips42"]    # Ubuntu packages, installed before the build
+upload_limit = "600M"                 # the largest request body nginx passes on; 64M when left out
 
 [processes.web]
 start = "bun run start"
@@ -97,8 +98,8 @@ optional = true
 Keys:
 
 - `runtime`, `version`: the toolchain. Leave them out to keep what the panel has. A tag that
-  names one not installed on the server is refused; it is installed from the panel's Runtimes
-  page first. Node toolchains carry `pnpm` and `yarn` through corepack, which follows
+  names one not installed on the server is refused; it is installed from System → Runtimes
+  in the panel first. Node toolchains carry `pnpm` and `yarn` through corepack, which follows
   `packageManager` in `package.json`.
 - `install`, `build`, `migrate`: run as the app's own user through `sh -c`, in the release
   directory. A key left out keeps the panel's value. Without a file, Ferrum prefills them at
@@ -109,6 +110,11 @@ Keys:
   Ubuntu package refuses the deploy. A package dropped from the list is kept and the app's page says
   so, with an Uninstall button; a deploy never removes anything. Left out, the panel's list
   stands. Packages are system-wide.
+- `upload_limit`: the largest request body the app accepts, on every path and every name it
+  serves: a whole number followed by `K`, `M` or `G`, from `1M` to `10G`. Ferrum writes it as
+  the app's `client_max_body_size` in nginx; any other value refuses the deploy before anything
+  is built. Left out, the app gets 64 MB. Set it whenever the app takes uploads larger than
+  that, instead of copying `location` blocks into the app's own nginx directives.
 - `[processes.<name>]`: one table per process. A name is lowercase letters, digits and
   underscores. `web` is the usual name for the process that answers `/`.
   - `start`: the command, bare, no port flag. Anything one process needs that its siblings
