@@ -76,6 +76,7 @@ fn start(
     what: &str,
     work: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
 ) -> ApiResult<()> {
+    app.gate.known()?;
     {
         let mut jobs = app.hardening.lock().unwrap();
         if jobs.get(&job) == Some(&Install::Running) {
@@ -86,10 +87,14 @@ fn start(
         jobs.insert(job, Install::Running);
     }
     let slots = app.hardening.clone();
+    let gate = app.gate.clone();
     tokio::spawn(async move {
-        let outcome = match tokio::task::spawn_blocking(work).await {
-            Ok(Ok(())) => Install::Idle,
-            Ok(Err(e)) => Install::Failed(security_error(e).message),
+        let outcome = match gate.apt().await {
+            Ok((_apt, _)) => match tokio::task::spawn_blocking(work).await {
+                Ok(Ok(())) => Install::Idle,
+                Ok(Err(e)) => Install::Failed(security_error(e).message),
+                Err(e) => Install::Failed(e.to_string()),
+            },
             Err(e) => Install::Failed(e.to_string()),
         };
         slots.lock().unwrap().insert(job, outcome);
@@ -106,6 +111,7 @@ async fn enable_firewall(
     caller: Caller,
 ) -> ApiResult<(StatusCode, Json<View>)> {
     caller.person()?;
+    app.gate.known()?;
     let enabled = app
         .platform
         .ufw_status()

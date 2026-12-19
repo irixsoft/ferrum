@@ -241,12 +241,39 @@ pub async fn create(
         .ok_or_else(|| DbError::NotFound.into())
 }
 
+pub fn missing_extension_packages(
+    platform: &dyn Platform,
+    extensions: &[String],
+) -> Result<Vec<String>, PlatformError> {
+    let major = platform.postgres_major_installed().unwrap_or(DEFAULT_MAJOR);
+    let wanted: Vec<String> = extensions
+        .iter()
+        .filter_map(|ext| PACKAGED.iter().find(|(name, _)| *name == ext))
+        .map(|(_, package)| install::extension_package(major, package))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
+    let present = platform.installed_packages(&refs)?;
+    Ok(wanted
+        .into_iter()
+        .filter(|p| !present.contains(p))
+        .collect())
+}
+
 fn enable_on_host(platform: &dyn Platform, database: &str, extension: &str) -> Result<(), DbError> {
     if let Some((_, package)) = PACKAGED.iter().find(|(name, _)| *name == extension) {
         let major = platform.postgres_major_installed().unwrap_or(DEFAULT_MAJOR);
-        platform
-            .install_packages(&[&install::extension_package(major, package)])
-            .map_err(|e| DbError::Host(format!("installing {package} failed: {e}")))?;
+        let pkg = install::extension_package(major, package);
+        let present = platform
+            .installed_packages(&[&pkg])
+            .map_err(|e| DbError::Host(format!("checking {package} failed: {e}")))?;
+        if !present.contains(&pkg) {
+            platform
+                .install_packages(&[&pkg])
+                .map_err(|e| DbError::Host(format!("installing {package} failed: {e}")))?;
+        }
     }
     platform
         .postgres_sql(database, &sql::create_extension(extension))

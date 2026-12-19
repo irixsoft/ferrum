@@ -63,4 +63,10 @@ impl From<JsonRejection> for ApiError {
     }
 }
 
+impl From<ferrum_core::release::ReleaseError> for ApiError {
+    fn from(e: ferrum_core::release::ReleaseError) -> Self {
+        Self::conflict(e.to_string())
+    }
+}
+
 pub type ApiResult<T> = Result<T, ApiError>;

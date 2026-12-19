@@ -8,6 +8,7 @@ use crate::apps::{self, App, env, packages};
 use crate::events::{self, Kind};
 use crate::github::commits;
 use crate::manifest::{self, FileRecord, Manifest, TOML_NAME};
+use crate::release::ReleaseError;
 use crate::runtime::toolchain;
 use crate::runtime::{Phase, RuntimeKind};
 use crate::{postgres, runtime as rt};
@@ -31,6 +32,7 @@ pub struct Job {
     running: Vec<String>,
     stopped: Vec<String>,
     refused: bool,
+    packages_installed: bool,
     previous: Option<Release>,
     before_manifest: Option<App>,
     follows: bool,
@@ -53,12 +55,16 @@ impl Job {
             running,
             stopped: Vec::new(),
             refused: false,
+            packages_installed: false,
             previous: None,
             before_manifest: None,
         }
     }
 
     pub async fn pipeline(&mut self) -> anyhow::Result<Outcome> {
+        if self.ctx.gate.release().known.is_some() {
+            let _ = self.ctx.gate.apt().await;
+        }
         if self.deploy.trigger == Trigger::Rollback {
             return self.rollback().await;
         }
@@ -599,6 +605,7 @@ impl Job {
                         .collect(),
                 ),
                 routes: Some(before.routes.iter().map(apps::NewRoute::from).collect()),
+                packages: (!self.packages_installed).then(|| before.packages.clone()),
                 file_record: Some(before.file_record.clone()),
                 upload_limit: Some(before.upload_limit.clone()),
                 ..apps::AppChanges::default()
@@ -626,6 +633,11 @@ impl Job {
             );
         }
         if !platform.file_exists(Path::new(GIT)) {
+            let gate = self.ctx.gate.clone();
+            let (_apt, _) = match gate.apt().await {
+                Ok(held) => held,
+                Err(e) => return self.refuse(e.to_string()).await,
+            };
             self.say("Installing git").await?;
             platform
                 .install_packages(&["git"])
@@ -714,19 +726,42 @@ impl Job {
                 .skip(DeployState::InstallingSystemPackages, "no system packages")
                 .await;
         }
+        let missing = packages::missing(self.ctx.platform.as_ref(), &self.app.packages)
+            .context("checking system packages")?;
+        if missing.is_empty() {
+            return self
+                .skip(
+                    DeployState::InstallingSystemPackages,
+                    &format!("all {} packages already present", self.app.packages.len()),
+                )
+                .await;
+        }
         self.enter(DeployState::InstallingSystemPackages).await?;
-        let resolved: Vec<String> = self
-            .app
-            .packages
+        if let Err(e) = self.ctx.gate.known() {
+            return self.refuse(e.to_string()).await;
+        }
+        let resolved: Vec<String> = missing
             .iter()
             .flat_map(|p| self.ctx.platform.resolve_package(p))
             .collect();
         self.say(&format!("Installing {}", resolved.join(", ")))
             .await?;
-        let preexisting = packages::install(self.ctx.platform.as_ref(), &self.app.packages)
-            .context("installing system packages")?;
+        let preexisting = match packages::install(
+            self.ctx.platform.as_ref(),
+            &self.ctx.gate,
+            &self.app.packages,
+        )
+        .await
+        {
+            Ok(preexisting) => preexisting,
+            Err(e) if e.downcast_ref::<ReleaseError>().is_some() => {
+                return self.refuse(e.to_string()).await;
+            }
+            Err(e) => return Err(e).context("installing system packages"),
+        };
+        self.packages_installed = true;
         packages::record(&self.ctx.state, &self.app.packages, &preexisting).await?;
-        let count = self.app.packages.len();
+        let count = missing.len();
         let note = if count == 1 {
             "1 package".to_string()
         } else {
