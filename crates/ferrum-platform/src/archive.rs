@@ -7,6 +7,7 @@ pub fn extract_tar_gz(archive: &[u8], dest: &Path, strip_components: u32) -> io:
     let root = dest.canonicalize()?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
     tar.set_preserve_permissions(false);
+    let mut symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     for entry in tar.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -19,15 +20,18 @@ pub fn extract_tar_gz(archive: &[u8], dest: &Path, strip_components: u32) -> io:
             }
             continue;
         };
-        let target = dest.join(rel);
+        let target = dest.join(&rel);
         let parent = target.parent().unwrap_or(dest);
         if !nearest_existing(parent)?.starts_with(&root) {
             return Err(escapes(&path));
         }
         std::fs::create_dir_all(parent)?;
-        if !parent.canonicalize()?.starts_with(&root) {
+        let real_parent = parent.canonicalize()?;
+        if !real_parent.starts_with(&root) {
             return Err(escapes(&path));
         }
+        let name = rel.file_name().ok_or_else(|| escapes(&path))?;
+        let real_target = real_parent.join(name);
         let kind = entry.header().entry_type();
         if kind.is_hard_link() || kind.is_symlink() {
             let link = entry
@@ -41,14 +45,35 @@ pub fn extract_tar_gz(archive: &[u8], dest: &Path, strip_components: u32) -> io:
                 if !source.canonicalize()?.starts_with(&root) {
                     return Err(escapes(&path));
                 }
-                std::fs::hard_link(&source, &target)?;
+                std::fs::hard_link(&source, &real_target)?;
                 continue;
             }
-            if !resolve(parent, &link).starts_with(dest) {
+            if resolve_inside(&root, &real_parent, &link, 0).is_none() {
                 return Err(escapes(&path));
             }
+            entry.unpack(&real_target)?;
+            symlinks.push((real_target, link));
+            if let Err(e) = verify_symlinks(&root, &symlinks, &path) {
+                for (created, _) in &symlinks {
+                    let _ = std::fs::remove_file(created);
+                }
+                return Err(e);
+            }
+            continue;
         }
-        entry.unpack(&target)?;
+        entry.unpack(&real_target)?;
+    }
+    Ok(())
+}
+
+fn verify_symlinks(root: &Path, symlinks: &[(PathBuf, PathBuf)], path: &Path) -> io::Result<()> {
+    for (at, link) in symlinks {
+        let Some(parent) = at.parent() else {
+            return Err(escapes(path));
+        };
+        if resolve_inside(root, parent, link, 0).is_none() {
+            return Err(escapes(path));
+        }
     }
     Ok(())
 }
@@ -63,19 +88,37 @@ fn nearest_existing(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn resolve(dir: &Path, link: &Path) -> PathBuf {
-    let mut out = dir.to_path_buf();
+fn resolve_inside(root: &Path, dir: &Path, link: &Path, depth: u8) -> Option<PathBuf> {
+    if depth > 40 || !dir.starts_with(root) {
+        return None;
+    }
+    let mut cur = dir.to_path_buf();
     for component in link.components() {
         match component {
-            Component::Normal(part) => out.push(part),
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                if cur == root {
+                    return None;
+                }
+                cur.pop();
+                if !cur.starts_with(root) {
+                    return None;
+                }
             }
-            other => out = PathBuf::from(other.as_os_str()),
+            Component::Normal(part) => {
+                let parent = cur.clone();
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    let target = std::fs::read_link(&cur).ok()?;
+                    cur = resolve_inside(root, &parent, &target, depth + 1)?;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    out
+    cur.starts_with(root).then_some(cur)
 }
 
 pub fn extract_zip(archive: &[u8], dest: &Path, strip_components: u32) -> io::Result<()> {
@@ -320,5 +363,48 @@ pub(crate) mod tests {
         let archive = tar_gz(&[("top/only", b"x")]);
         extract_tar_gz(&archive, dir.path(), 2).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn chained_or_aliased_symlinks_cannot_escape_the_destination() {
+        let outer = tempfile::tempdir().unwrap();
+        let outside = outer.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let dest = outer.path().join("alias");
+        let archive = tar_with(|t| {
+            link(t, tar::EntryType::Symlink, "sub", ".");
+            link(t, tar::EntryType::Symlink, "sub/escape", "..");
+            file(t, "sub/escape/outside/evil", b"x", 0o644);
+        });
+        assert!(extract_tar_gz(&archive, &dest, 0).is_err());
+        assert!(!outside.join("evil").exists());
+        assert!(std::fs::symlink_metadata(dest.join("escape")).is_err());
+
+        let dest = outer.path().join("forward");
+        let archive = tar_with(|t| {
+            link(t, tar::EntryType::Symlink, "d/to_root", "..");
+            link(t, tar::EntryType::Symlink, "escape", "d/to_root/..");
+            file(t, "escape/outside/evil", b"x", 0o644);
+        });
+        assert!(extract_tar_gz(&archive, &dest, 0).is_err());
+        assert!(!outside.join("evil").exists());
+
+        let dest = outer.path().join("reverse");
+        let archive = tar_with(|t| {
+            link(t, tar::EntryType::Symlink, "escape", "d/to_root/..");
+            link(t, tar::EntryType::Symlink, "d/to_root", "..");
+            file(t, "escape/outside/evil", b"x", 0o644);
+        });
+        assert!(extract_tar_gz(&archive, &dest, 0).is_err());
+        assert!(!outside.join("evil").exists());
+        assert!(std::fs::symlink_metadata(dest.join("escape")).is_err());
+
+        let dest = outer.path().join("cycle");
+        let archive = tar_with(|t| {
+            link(t, tar::EntryType::Symlink, "a", "b");
+            link(t, tar::EntryType::Symlink, "b", "a");
+        });
+        assert!(extract_tar_gz(&archive, &dest, 0).is_err());
     }
 }

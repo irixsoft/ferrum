@@ -801,6 +801,27 @@ async fn a_locked_package_list_is_refused_before_anything_installs() {
 }
 
 #[tokio::test]
+async fn an_invalid_package_in_an_update_refuses_before_installing_any_sibling() {
+    let (h, cookie, _github) = signed_in_and_connected().await;
+    h.create_app("ledger", &cookie).await;
+    let before = h.platform.calls_matching("install_packages").len();
+
+    let res = h
+        .patch_with_cookie(
+            "/api/apps/ledger",
+            r#"{"packages":["ffmpeg","bad!"]}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.json);
+    assert_eq!(
+        h.platform.calls_matching("install_packages").len(),
+        before,
+        "no package is installed when another name in the list is invalid"
+    );
+}
+
+#[tokio::test]
 async fn apps_need_a_session() {
     let (h, _cookie, _github) = signed_in_and_connected().await;
     assert_eq!(h.get("/api/apps").await.status, StatusCode::UNAUTHORIZED);
@@ -808,4 +829,22 @@ async fn apps_need_a_session() {
         h.post("/api/apps/detect", "{}").await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn detecting_an_invalid_repository_ref_or_root_is_refused_up_front() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    let before = github.mint_calls();
+    for body in [
+        r#"{"repository":"../..","ref":"main"}"#,
+        r#"{"repository":"irixsoft/..","ref":"main"}"#,
+        r#"{"repository":"irixsoft/ledger","ref":"--upload-pack=id"}"#,
+        r#"{"repository":"irixsoft/ledger","ref":"main?x=1"}"#,
+        r#"{"repository":"irixsoft/ledger","ref":"main","root":"../secret"}"#,
+        r#"{"repository":"irixsoft/ledger","ref":"main","root":"apps/web\nUser=root"}"#,
+    ] {
+        let res = h.post_with_cookie("/api/apps/detect", body, &cookie).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{body}: {}", res.text);
+    }
+    assert_eq!(github.mint_calls(), before);
 }

@@ -113,6 +113,9 @@ async fn callback(Extract(app): Extract<AppState>, Query(query): Query<Callback>
 async fn exchange(app: &AppState, query: Callback) -> Result<(), Failed> {
     let state = query.state.unwrap_or_default();
     let code = query.code.filter(|c| !c.is_empty()).ok_or(Failed::NoCode)?;
+    if !manifest::valid_code(&code) {
+        return Err(Failed::Refused);
+    }
 
     if !manifest::consume_state(&app.db, &state).await? {
         return Err(Failed::Expired);
@@ -147,8 +150,14 @@ async fn tags(
     _: Caller,
     Path((owner, repo)): Path<(String, String)>,
 ) -> ApiResult<Json<Vec<github::refs::Tag>>> {
+    let repository = format!("{owner}/{repo}");
+    if !ferrum_core::apps::valid_repository(&repository) {
+        return Err(ApiError::bad_request(
+            "The repository must be named owner/repo.",
+        ));
+    }
     app.github
-        .tags(&app.db, &format!("{owner}/{repo}"))
+        .tags(&app.db, &repository)
         .await
         .map(Json)
         .map_err(reachable)

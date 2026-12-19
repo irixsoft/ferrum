@@ -134,13 +134,10 @@ impl Ferrum {
             async {
                 let found = apps::find(&self.state, &args.slug).await?;
                 let source = logs::source(args.source.as_deref())?;
-                let process = match &args.process {
-                    Some(name) => name.clone(),
-                    None => found
-                        .command_processes()
-                        .next()
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| "web".into()),
+                let process = if source == ferrum_core::logs::Source::App {
+                    logs::process_of(&found, args.process.as_deref())?
+                } else {
+                    String::new()
                 };
                 let lines = args.lines.unwrap_or(DEFAULT_LINES).clamp(1, MAX_LINES);
                 Ok::<_, ApiError>(ferrum_core::logs::tail(

@@ -60,6 +60,13 @@ pub fn valid_organization(login: &str) -> bool {
         && !login.contains("--")
 }
 
+pub fn valid_code(code: &str) -> bool {
+    !code.is_empty()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 pub async fn issue_state(state: &State) -> anyhow::Result<String> {
     let value = secret::generate();
     let hash = secret::hash(&value);
@@ -111,6 +118,9 @@ struct Owner {
 
 impl Api {
     pub async fn exchange(&self, code: &str) -> anyhow::Result<NewConnection> {
+        if !valid_code(code) {
+            anyhow::bail!("the manifest code is not valid");
+        }
         let route = format!("/app-manifests/{code}/conversions");
         let converted: Converted = self
             .anonymous()?

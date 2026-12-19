@@ -41,6 +41,12 @@ pub async fn commit(
     repository: &str,
     git_ref: &str,
 ) -> anyhow::Result<Head> {
+    if !crate::apps::valid_repository(repository) {
+        anyhow::bail!("The repository must be named owner/repo.");
+    }
+    if !crate::apps::valid_git_ref(git_ref) {
+        anyhow::bail!("Choose a valid branch, tag or commit.");
+    }
     let found: CommitRef = api
         .installed(state, super::owner_of(repository))
         .await?

@@ -1081,3 +1081,25 @@ async fn the_upload_limit_changes_only_while_following_and_a_rollback_brings_bac
     assert_eq!(upload_limit(&h, &cookie).await, "2g");
     assert_eq!(vhost_limit(&h), "2g;");
 }
+
+#[tokio::test]
+async fn deploying_an_unsafe_git_ref_is_refused_before_calling_github() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    h.create_app("ledger", &cookie).await;
+    let before = github.mint_calls();
+
+    for bad in [
+        "../../../irixsoft/notes/commits/main",
+        "--upload-pack=id",
+        "main?x=1",
+        "main#frag",
+        "main%2e",
+    ] {
+        let body = json!({ "ref": bad }).to_string();
+        let res = h
+            .post_with_cookie("/api/apps/ledger/deploys", &body, &cookie)
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{bad}: {}", res.text);
+    }
+    assert_eq!(github.mint_calls(), before);
+}

@@ -250,16 +250,38 @@ fn valid_path(path: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "/-_.~".contains(c))
 }
 
-fn valid_repository(full_name: &str) -> bool {
+pub fn valid_repository(full_name: &str) -> bool {
     let Some((owner, repo)) = full_name.split_once('/') else {
         return false;
     };
     let ok = |s: &str| {
         !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.starts_with('-')
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
     };
     ok(owner) && ok(repo)
+}
+
+pub fn valid_git_ref(git_ref: &str) -> bool {
+    !git_ref.is_empty()
+        && !git_ref.starts_with('-')
+        && !git_ref.starts_with('/')
+        && !git_ref.ends_with('/')
+        && !git_ref.ends_with('.')
+        && !git_ref.contains("..")
+        && !git_ref.contains("//")
+        && !git_ref.contains("@{")
+        && git_ref
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+        && git_ref.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(c, '?' | '#' | '%' | '\\' | '~' | '^' | ':' | '*' | '[')
+        })
 }
 
 fn invalid(message: impl Into<String>) -> AppError {
@@ -413,10 +435,10 @@ pub fn validate(new: &NewApp) -> Result<Vec<NewDomain>, AppError> {
     if !valid_repository(&new.repository) {
         return Err(invalid("The repository must be named owner/repo."));
     }
-    if new.git_ref.trim().is_empty() || new.git_ref.contains("..") || new.git_ref.contains(' ') {
+    if !valid_git_ref(&new.git_ref) {
         return Err(invalid("Choose a tag to deploy."));
     }
-    if new.root.starts_with('/') || new.root.contains("..") {
+    if !processes::valid_dir(&new.root) {
         return Err(invalid("The root directory is relative to the repository."));
     }
     if new.toolchain != new.runtime {
@@ -2194,5 +2216,82 @@ pub(crate) mod tests {
             ),
             Err(AppError::Locked { field: "packages" })
         ));
+    }
+
+    #[test]
+    fn a_root_directory_with_unit_or_nginx_metacharacters_is_refused() {
+        for bad in [
+            "/etc",
+            "../secret",
+            "apps/web\nUser=root",
+            "apps/web\r\nExecStart=/bin/id",
+            "apps/web;access_log /tmp/x;",
+            "apps/web\"x",
+            "apps/web{a}",
+            "apps/$uri",
+            "apps/%h",
+            "apps/#comment",
+            "apps/with space",
+            "apps/\0null",
+        ] {
+            let mut new = new_app("ledger", &[("/", "main", false)]);
+            new.root = bad.into();
+            assert!(validate(&new).is_err(), "{bad:?}");
+        }
+        for good in ["", "apps/web", "apps/web/", ".medusa/server"] {
+            let mut new = new_app("ledger", &[("/", "main", false)]);
+            new.root = good.into();
+            assert!(validate(&new).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_repositories_and_git_refs_are_refused() {
+        for bad_repo in [
+            "../..",
+            "irixsoft/..",
+            "irixsoft/.",
+            "./ledger",
+            "-irixsoft/ledger",
+            "irixsoft/-ledger",
+            "irixsoft/a/b",
+        ] {
+            let mut new = new_app("ledger", &[("/", "main", false)]);
+            new.repository = bad_repo.into();
+            assert!(validate(&new).is_err(), "{bad_repo:?}");
+        }
+        for good_repo in ["irixsoft/ledger", "my-org/app_1.2", "a.b/c.d"] {
+            let mut new = new_app("ledger", &[("/", "main", false)]);
+            new.repository = good_repo.into();
+            assert!(validate(&new).is_ok(), "{good_repo:?}");
+        }
+        for bad_ref in [
+            "-v1",
+            "--upload-pack=id",
+            "main?x=1",
+            "main#frag",
+            "main%2e",
+            "main\\x",
+            "main\nid",
+            "/main",
+            "main/",
+            "a//b",
+            "../other",
+        ] {
+            let mut new = new_app("ledger", &[("/", "main", false)]);
+            new.git_ref = bad_ref.into();
+            assert!(validate(&new).is_err(), "{bad_ref:?}");
+        }
+        for good_ref in [
+            "main",
+            "v1.0.0",
+            "release/2026-01",
+            "feat_1+build.2",
+            "0123456789abcdef",
+        ] {
+            let mut new = new_app("ledger", &[("/", "main", false)]);
+            new.git_ref = good_ref.into();
+            assert!(validate(&new).is_ok(), "{good_ref:?}");
+        }
     }
 }

@@ -63,7 +63,7 @@ async fn read(
 }
 
 /// The named command process, else the first one; a folder-only app has no application log.
-fn process_of(app: &apps::App, wanted: Option<&str>) -> ApiResult<String> {
+pub(crate) fn process_of(app: &apps::App, wanted: Option<&str>) -> ApiResult<String> {
     match wanted {
         Some(name) => match app.process(name) {
             Some(p) if p.is_command() => Ok(p.name.clone()),

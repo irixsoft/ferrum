@@ -248,6 +248,9 @@ pub async fn remove(
     kind: RuntimeKind,
     version: &str,
 ) -> anyhow::Result<Removal> {
+    if !by_kind(kind).valid_version(version) {
+        return Ok(Removal::NotInstalled);
+    }
     let _held = lock(kind, version).await;
     if find(state, kind, version).await?.is_none() {
         return Ok(Removal::NotInstalled);
@@ -1243,5 +1246,27 @@ mod tests {
             .unwrap();
         let ran = calls.iter().position(|c| c == &run).unwrap();
         assert!(written < packages && packages < ran, "{calls:#?}");
+    }
+
+    #[tokio::test]
+    async fn removing_an_invalid_version_is_refused_even_if_recorded() {
+        let (_dir, state) = state().await;
+        let store = Store::at("/r");
+        let platform = FakePlatform::new();
+        record(
+            &state,
+            RuntimeKind::Bun,
+            "../node",
+            &store.dir(RuntimeKind::Bun, "../node"),
+            1,
+        )
+        .await
+        .unwrap();
+
+        let removed = remove(&state, &platform, &store, RuntimeKind::Bun, "../node")
+            .await
+            .unwrap();
+        assert_eq!(removed, Removal::NotInstalled);
+        assert!(platform.calls_matching("remove_tree").is_empty());
     }
 }
