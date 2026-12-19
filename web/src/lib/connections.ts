@@ -2,9 +2,10 @@ import type { ConnectionPoint, MetricRange, RoleConnections } from "@/types/api"
 
 /** The role the picker opens on: the most busy + idle connections now, the owner on a tie. */
 export function busiest(roles: RoleConnections[]): string | undefined {
+  const open = (r: RoleConnections) => (r.now ? r.now.busy + r.now.idle : 0);
   let best: RoleConnections | undefined;
   for (const r of roles) {
-    if (!best || r.now.busy + r.now.idle > best.now.busy + best.now.idle) best = r;
+    if (!best || open(r) > open(best)) best = r;
   }
   return best?.role;
 }

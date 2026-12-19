@@ -551,7 +551,8 @@ export interface RoleConnections {
   role: string;
   owner: boolean;
   limit: number;
-  now: ConnectionCount;
+  /** null when PostgreSQL could not be asked. */
+  now: ConnectionCount | null;
   points: ConnectionPoint[];
 }
 

@@ -62,6 +62,33 @@ async fn each_role_reads_its_own_connections_now_against_its_own_limit() {
 }
 
 #[tokio::test]
+async fn the_chart_still_answers_when_postgres_cannot_count_connections_now() {
+    let (h, cookie) = signed_in().await;
+    h.platform.set_postgres_major(18);
+    let made = h
+        .post_with_cookie("/api/databases", r#"{"name":"ledger_prod"}"#, &cookie)
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.json);
+    h.platform.answer_sql(
+        "pg_stat_activity",
+        "ledger_prod|ledger_prod|active|1\nledger_prod|ledger_prod|idle|19\n",
+    );
+    Sampler::new(h.db.clone(), h.platform.clone())
+        .tick()
+        .await
+        .unwrap();
+
+    h.platform.fail_next("pg_stat_activity");
+    let res = h
+        .get_with_cookie("/api/databases/ledger_prod/connections?range=1h", &cookie)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.json);
+    let owner = &res.json["roles"][0];
+    assert_eq!(owner["now"], serde_json::Value::Null);
+    assert_eq!(owner["points"][0]["idle"], 19);
+}
+
+#[tokio::test]
 async fn two_ticks_of_the_sampler_put_the_host_and_the_app_on_their_charts() {
     let (h, cookie) = signed_in().await;
     h.create_app("ledger", &cookie).await;

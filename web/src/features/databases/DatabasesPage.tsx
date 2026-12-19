@@ -442,7 +442,7 @@ function Connections({ db }: { db: Database }) {
       },
     [role],
   );
-  const total = role ? role.now.busy + role.now.idle : null;
+  const total = role?.now ? role.now.busy + role.now.idle : null;
   const limit = role?.limit ?? db.connection_limit;
   const used = total === null ? 0 : pct(total, limit);
   const point = role && hovered !== null ? role.points[hovered] : undefined;

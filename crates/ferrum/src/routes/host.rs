@@ -121,7 +121,7 @@ struct RoleConnections {
     role: String,
     owner: bool,
     limit: u32,
-    now: Now,
+    now: Option<Now>,
     points: Vec<Reading>,
 }
 
@@ -148,21 +148,30 @@ async fn database_connections(
         .ok_or_else(|| ApiError::not_found(DbError::NotFound.to_string()))?;
     let counts = if app.platform.postgres_major_installed().is_some() {
         let platform = app.platform.clone();
-        tokio::task::spawn_blocking(move || connections::now(&*platform))
+        match tokio::task::spawn_blocking(move || connections::now(&*platform))
             .await
-            .map_err(anyhow::Error::from)??
+            .map_err(anyhow::Error::from)
+        {
+            Ok(Ok(counts)) => Some(counts),
+            Ok(Err(e)) | Err(e) => {
+                tracing::warn!(error = %e, database = %found.name, "counting connections now");
+                None
+            }
+        }
     } else {
-        Vec::new()
+        Some(Vec::new())
     };
     let mut roles = Vec::with_capacity(found.roles.len());
     for role in found.roles {
-        let now = counts
-            .iter()
-            .find(|c| c.database == found.name && c.role == role.name)
-            .map_or_else(Now::default, |c| Now {
-                busy: c.busy,
-                idle: c.idle,
-            });
+        let now = counts.as_ref().map(|counts| {
+            counts
+                .iter()
+                .find(|c| c.database == found.name && c.role == role.name)
+                .map_or_else(Now::default, |c| Now {
+                    busy: c.busy,
+                    idle: c.idle,
+                })
+        });
         roles.push(RoleConnections {
             points: connections::chart(&app.db, &found.id, &role.name, since).await?,
             role: role.name,
