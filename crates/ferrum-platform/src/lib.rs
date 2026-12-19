@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use detect::{
-    Arch, HostInfo, OsRelease, Unsupported, check_supported, detect, parse_os_release,
+    Arch, HostInfo, KNOWN_RELEASES, KnownRelease, OsRelease, Unsupported, check_supported, detect,
+    known_release, parse_os_release, read_host,
 };
 pub use exec::{Exit, Stream};
 pub use fake::FakePlatform;
