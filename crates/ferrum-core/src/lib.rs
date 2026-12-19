@@ -18,6 +18,7 @@ pub mod nginx;
 pub mod postgres;
 pub mod push;
 pub mod redis;
+pub mod release;
 pub mod runtime;
 mod secret;
 pub mod secrets;
