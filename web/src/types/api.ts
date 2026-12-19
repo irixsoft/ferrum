@@ -526,6 +526,29 @@ export interface MetricSeries {
   values: Record<string, number[]>;
 }
 
+export interface ConnectionCount {
+  busy: number;
+  idle: number;
+}
+
+/** `at` in Unix seconds, the start of its slice; busy and idle are the slice's busiest reading. */
+export interface ConnectionPoint extends ConnectionCount {
+  at: number;
+}
+
+export interface RoleConnections {
+  role: string;
+  owner: boolean;
+  limit: number;
+  now: ConnectionCount;
+  points: ConnectionPoint[];
+}
+
+/** Owner role first. */
+export interface DatabaseConnections {
+  roles: RoleConnections[];
+}
+
 export type RuleAction = "allow" | "deny" | "reject" | "limit";
 export type RuleDirection = "in" | "out";
 export type IpVersion = "both" | "v4" | "v6";

@@ -6,6 +6,8 @@ use axum::{Json, Router, routing::get};
 use ferrum_core::apps::{self, AppError};
 use ferrum_core::host::{self, HostStatus};
 use ferrum_core::metrics::{self, HOST, POINTS};
+use ferrum_core::postgres::connections::{self, Reading};
+use ferrum_core::postgres::{self, DbError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -16,6 +18,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/host", get(status))
         .route("/api/metrics", get(host_metrics))
         .route("/api/apps/{slug}/metrics", get(app_metrics))
+        .route(
+            "/api/databases/{name}/connections",
+            get(database_connections),
+        )
 }
 
 #[derive(Deserialize, Default)]
@@ -98,6 +104,64 @@ async fn app_metrics(
         .ok_or_else(|| ApiError::not_found(AppError::NotFound.to_string()))?;
     let since = window_secs(window.range.as_deref())?;
     Ok(Json(app_series(&app, &found, since).await?))
+}
+
+#[derive(Serialize)]
+struct RoleConnections {
+    role: String,
+    owner: bool,
+    limit: u32,
+    now: Now,
+    points: Vec<Reading>,
+}
+
+#[derive(Serialize, Default)]
+struct Now {
+    busy: u32,
+    idle: u32,
+}
+
+#[derive(Serialize)]
+struct Connections {
+    roles: Vec<RoleConnections>,
+}
+
+async fn database_connections(
+    Extract(app): Extract<AppState>,
+    _: Caller,
+    Path(name): Path<String>,
+    Query(window): Query<Window>,
+) -> ApiResult<Json<Connections>> {
+    let since = window_secs(window.range.as_deref())?;
+    let found = postgres::by_name(&app.db, &name)
+        .await?
+        .ok_or_else(|| ApiError::not_found(DbError::NotFound.to_string()))?;
+    let counts = if app.platform.postgres_major_installed().is_some() {
+        let platform = app.platform.clone();
+        tokio::task::spawn_blocking(move || connections::now(&*platform))
+            .await
+            .map_err(anyhow::Error::from)??
+    } else {
+        Vec::new()
+    };
+    let mut roles = Vec::with_capacity(found.roles.len());
+    for role in found.roles {
+        let now = counts
+            .iter()
+            .find(|c| c.database == found.name && c.role == role.name)
+            .map_or_else(Now::default, |c| Now {
+                busy: c.busy,
+                idle: c.idle,
+            });
+        roles.push(RoleConnections {
+            points: connections::chart(&app.db, &found.id, &role.name, since).await?,
+            role: role.name,
+            owner: role.owner,
+            limit: role.connection_limit,
+            now,
+        });
+    }
+    Ok(Json(Connections { roles }))
 }
 
 pub(crate) async fn app_series(

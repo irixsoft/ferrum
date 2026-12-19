@@ -9,13 +9,18 @@ import { UpdateBanner } from "@/components/UpdateBanner";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { DeployRail } from "@/components/DeployLadder";
 import { NAV } from "@/components/nav";
+import { Pill } from "@/components/ui/Pill";
 import { useRunningDeploy } from "@/lib/api";
+import { RANGES, useRange } from "@/lib/range";
 import { cn } from "@/lib/utils";
+
+const RANGED = ["/", "/system", "/databases"];
 
 /** Chrome only. Nothing under src/features may import from here. */
 export function MobileShell({ children }: { children: ReactNode }) {
   const path = useRouterState({ select: (s) => s.location.pathname });
   const { data: deploy } = useRunningDeploy();
+  const { range, setRange } = useRange();
 
   const detail = /^\/apps\/(.+)$/.exec(path);
   const isDetail = detail !== null;
@@ -60,7 +65,23 @@ export function MobileShell({ children }: { children: ReactNode }) {
       </header>
       <PushOffer bottom="bottom-24" />
 
-      <main className="flex-1 px-4 py-5 pb-28">{children}</main>
+      <main className="flex-1 px-4 py-5 pb-28">
+        {RANGED.some((to) => (to === "/" ? path === "/" : path.startsWith(to))) ? (
+          <div className="flex gap-2 mb-5">
+            {RANGES.map((r) => (
+              <Pill
+                key={r.value}
+                active={range === r.value}
+                onClick={() => setRange(r.value)}
+                className="flex-1 h-10 px-3 text-[13.5px]"
+              >
+                {r.label}
+              </Pill>
+            ))}
+          </div>
+        ) : null}
+        {children}
+      </main>
 
       <nav className="fixed inset-x-3 bottom-0 z-40 pb-safe">
         <div className="mb-3 h-16 grid grid-cols-5 rounded-shell bg-surface/95 backdrop-blur border border-line shadow-lift">

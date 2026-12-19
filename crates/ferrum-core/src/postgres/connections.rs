@@ -1,4 +1,5 @@
 use super::MAINTENANCE_DB;
+use crate::metrics::{self, POINTS};
 use crate::state::State;
 use ferrum_platform::Platform;
 use serde::Serialize;
@@ -112,11 +113,43 @@ pub async fn readings(
     .await?)
 }
 
+/// `readings` oldest first; per slice of the chart's `since_secs` before `now`, the one with the
+/// largest busy + idle, dated at the slice's start.
+pub fn peaks(readings: &[Reading], now: i64, since_secs: u64) -> Vec<Reading> {
+    let slice = metrics::slice(since_secs, POINTS);
+    let from = (now - since_secs as i64).div_euclid(slice) * slice + slice;
+    let mut out: Vec<Reading> = Vec::new();
+    for r in readings.iter().filter(|r| r.at >= from) {
+        let at = r.at.div_euclid(slice) * slice;
+        match out.last_mut() {
+            Some(last) if last.at == at => {
+                if r.busy + r.idle > last.busy + last.idle {
+                    last.busy = r.busy;
+                    last.idle = r.idle;
+                }
+            }
+            _ => out.push(Reading { at, ..r.clone() }),
+        }
+    }
+    out
+}
+
+pub async fn chart(
+    state: &State,
+    database_id: &str,
+    role: &str,
+    since_secs: u64,
+) -> anyhow::Result<Vec<Reading>> {
+    let now = metrics::now();
+    let found = readings(state, database_id, role, now - since_secs as i64).await?;
+    Ok(peaks(&found, now, since_secs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::apps::tests::state;
-    use crate::metrics::{self, RETENTION};
+    use crate::metrics::RETENTION;
     use crate::postgres::{self, NewRole, roles, tests::new};
     use ferrum_platform::FakePlatform;
 
@@ -141,6 +174,39 @@ mod tests {
             }]
         );
         assert_eq!(p.calls_matching("postgres_sql postgres SELECT").len(), 1);
+    }
+
+    const WEEK: u64 = 7 * 24 * 60 * 60;
+
+    fn reading(at: i64, busy: u32, idle: u32) -> Reading {
+        Reading { at, busy, idle }
+    }
+
+    #[test]
+    fn a_seven_day_point_is_the_busiest_reading_in_its_slice_not_the_average() {
+        let slice = 28 * 60;
+        let now = 1_800_000_000 / slice * slice;
+        let start = now - 10 * slice;
+        let mut found: Vec<Reading> = (0..slice / 10)
+            .map(|i| reading(start + i * 10, 0, 2))
+            .collect();
+        found[57] = reading(start + 570, 1, 19);
+        found.push(reading(start + slice, 0, 2));
+        assert_eq!(
+            peaks(&found, now, WEEK),
+            vec![reading(start, 1, 19), reading(start + slice, 0, 2)]
+        );
+    }
+
+    #[test]
+    fn seven_days_of_ten_second_readings_make_no_more_points_than_the_metric_charts() {
+        let now = 1_800_000_123;
+        let found: Vec<Reading> = (0..=(WEEK as i64 / 10))
+            .map(|i| reading(now - WEEK as i64 + i * 10, 0, 2))
+            .collect();
+        let points = peaks(&found, now, WEEK);
+        assert!(points.len() <= POINTS, "{}", points.len());
+        assert!(points.len() >= POINTS - 1, "{}", points.len());
     }
 
     async fn reading_at(state: &State, at: i64, database_id: &str, role: &str) {
