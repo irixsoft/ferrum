@@ -202,6 +202,7 @@ impl ServiceAction {
 pub trait Platform: Send + Sync {
     fn resolve_package(&self, name: &str) -> Vec<String>;
     fn install_packages(&self, names: &[&str]) -> Result<(), PlatformError>;
+    fn upgrade_packages(&self, names: &[&str]) -> Result<(), PlatformError>;
     fn installed_packages(&self, names: &[&str]) -> Result<Vec<String>, PlatformError>;
     fn remove_packages(&self, names: &[&str]) -> Result<(), PlatformError>;
     fn add_apt_repo(&self, name: &str, key_url: &str, line: &str) -> Result<(), PlatformError>;

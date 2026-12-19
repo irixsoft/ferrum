@@ -1,10 +1,12 @@
+use crate::events::{self, Kind};
 use crate::release::Gate;
+use crate::runtime::RuntimeKind;
 use crate::state::State;
 use ferrum_platform::ubuntu::{
-    REDIS_KEY_URL, SOURCES_DIR, is_empty_codename_line, nginx_repo_line, pgdg_repo_line,
-    redis_repo_line,
+    NGINX_UNIT, REDIS_KEY_URL, SOURCES_DIR, UFW_CONF, is_empty_codename_line, nginx_repo_line,
+    pg_cluster_unit, pgdg_repo_line, redis_repo_line,
 };
-use ferrum_platform::{AptSource, KnownRelease, Platform};
+use ferrum_platform::{AptSource, KnownRelease, Platform, ServiceAction};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::Path;
@@ -25,6 +27,11 @@ pub enum Step {
     PostgresSource,
     RedisSource,
     BrokenSourceLines,
+    NginxUpgrade,
+    PostgresUpgrade,
+    RedisUpgrade,
+    IcuForDotnet,
+    Firewall,
 }
 
 impl Step {
@@ -33,6 +40,11 @@ impl Step {
         Self::PostgresSource,
         Self::RedisSource,
         Self::BrokenSourceLines,
+        Self::NginxUpgrade,
+        Self::PostgresUpgrade,
+        Self::RedisUpgrade,
+        Self::IcuForDotnet,
+        Self::Firewall,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -41,15 +53,25 @@ impl Step {
             Self::PostgresSource => "PostgreSQL source",
             Self::RedisSource => "Redis source",
             Self::BrokenSourceLines => "broken source lines",
+            Self::NginxUpgrade => "nginx upgrade",
+            Self::PostgresUpgrade => "PostgreSQL upgrade",
+            Self::RedisUpgrade => "Redis upgrade",
+            Self::IcuForDotnet => "ICU for .NET",
+            Self::Firewall => "firewall",
         }
     }
 
     pub const fn source(self) -> Option<Step> {
         match self {
+            Self::NginxUpgrade => Some(Self::NginxSource),
+            Self::PostgresUpgrade => Some(Self::PostgresSource),
+            Self::RedisUpgrade => Some(Self::RedisSource),
             Self::NginxSource
             | Self::PostgresSource
             | Self::RedisSource
-            | Self::BrokenSourceLines => None,
+            | Self::BrokenSourceLines
+            | Self::IcuForDotnet
+            | Self::Firewall => None,
         }
     }
 }
@@ -241,6 +263,45 @@ async fn run_locked(
     {
         state.set_setting(RELEASE_KEY, &repair.to).await?;
         state.delete_setting(REPAIR_KEY).await?;
+        let packages = {
+            let platform = platform.clone();
+            match tokio::task::spawn_blocking(move || installed_package_labels(platform.as_ref()))
+                .await
+            {
+                Ok(Ok(packages)) => packages,
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "checking installed services for upgrade notification");
+                    Vec::new()
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "checking installed services for upgrade notification");
+                    Vec::new()
+                }
+            }
+        };
+        let sentence = finished_sentence(release.version, &packages);
+        events::emit(
+            state,
+            Kind::UbuntuUpgrade,
+            None,
+            release.version,
+            &sentence,
+            Some("/system"),
+        )
+        .await;
+    } else {
+        for (failed_step, error) in &outcome.failed {
+            let sentence = failed_sentence(release.version, *failed_step, error);
+            events::emit(
+                state,
+                Kind::UbuntuUpgrade,
+                None,
+                release.version,
+                &sentence,
+                Some("/system"),
+            )
+            .await;
+        }
     }
     Ok(Outcome {
         done: outcome.done,
@@ -292,6 +353,14 @@ where
             Ok(()) => {
                 steps[i].1 = StepState::Done;
                 outcome.done.push(current_step);
+                if steps.iter().any(|(s, st)| {
+                    source_of(*s) == Some(current_step) && !matches!(st, StepState::Done)
+                }) && let Some((_, broken_state)) =
+                    steps.iter_mut().find(|(s, _)| *s == broken_lines)
+                    && matches!(broken_state, StepState::Done)
+                {
+                    *broken_state = StepState::Pending;
+                }
             }
             Err(err) => {
                 let message = format!("{err:#}");
@@ -306,31 +375,68 @@ where
     Ok(outcome)
 }
 
+pub fn finished_sentence(version: &str, packages: &[&str]) -> String {
+    match packages {
+        [] => format!("Ubuntu {version} upgrade finished."),
+        [only] => {
+            format!(
+                "Ubuntu {version} upgrade finished: {only} now comes from its {version} source."
+            )
+        }
+        [first, second] => format!(
+            "Ubuntu {version} upgrade finished: {first} and {second} now come from their {version} sources."
+        ),
+        [head @ .., last] => format!(
+            "Ubuntu {version} upgrade finished: {} and {last} now come from their {version} sources.",
+            head.join(", ")
+        ),
+    }
+}
+
+pub fn failed_sentence(version: &str, step: Step, error: &str) -> String {
+    let error = error.trim();
+    let error = error.strip_suffix('.').unwrap_or(error);
+    format!(
+        "Ubuntu {version} upgrade: {} failed — {error}. Ferrum will try again at its next start.",
+        step.name()
+    )
+}
+
 pub async fn step(
-    _state: &State,
+    state: &State,
     platform: Arc<dyn Platform>,
     release: &'static KnownRelease,
     step: Step,
 ) -> anyhow::Result<()> {
-    tokio::task::spawn_blocking(move || match step {
-        Step::NginxSource => repair_source(
-            platform.as_ref(),
-            NGINX_REPO,
-            &nginx_repo_line(release.codename),
-        ),
-        Step::PostgresSource => repair_source(
-            platform.as_ref(),
-            PGDG_REPO,
-            &pgdg_repo_line(release.codename),
-        ),
-        Step::RedisSource => repair_source(
-            platform.as_ref(),
-            REDIS_REPO,
-            &redis_repo_line(release.codename),
-        ),
-        Step::BrokenSourceLines => broken_source_lines(platform.as_ref(), release),
-    })
-    .await?
+    match step {
+        Step::RedisUpgrade => upgrade_redis(state, platform).await,
+        Step::IcuForDotnet => icu_for_dotnet(state, platform, release).await,
+        other => {
+            tokio::task::spawn_blocking(move || match other {
+                Step::NginxSource => repair_source(
+                    platform.as_ref(),
+                    NGINX_REPO,
+                    &nginx_repo_line(release.codename),
+                ),
+                Step::PostgresSource => repair_source(
+                    platform.as_ref(),
+                    PGDG_REPO,
+                    &pgdg_repo_line(release.codename),
+                ),
+                Step::RedisSource => repair_source(
+                    platform.as_ref(),
+                    REDIS_REPO,
+                    &redis_repo_line(release.codename),
+                ),
+                Step::BrokenSourceLines => broken_source_lines(platform.as_ref(), release),
+                Step::NginxUpgrade => upgrade_nginx(platform.as_ref()),
+                Step::PostgresUpgrade => upgrade_postgres(platform.as_ref()),
+                Step::Firewall => check_firewall(platform.as_ref()),
+                Step::RedisUpgrade | Step::IcuForDotnet => unreachable!(),
+            })
+            .await?
+        }
+    }
 }
 
 fn repair_source(platform: &dyn Platform, name: &str, line: &str) -> anyhow::Result<()> {
@@ -391,13 +497,160 @@ fn repo_line(name: &str, release: &'static KnownRelease) -> Option<String> {
     }
 }
 
+fn has_source(platform: &dyn Platform, name: &str) -> anyhow::Result<bool> {
+    Ok(platform
+        .apt_sources()?
+        .into_iter()
+        .any(|s| s.name == name && s.enabled))
+}
+
 fn software_installed(platform: &dyn Platform, name: &str) -> anyhow::Result<bool> {
     match name {
         NGINX_REPO => Ok(!platform.installed_packages(&["nginx"])?.is_empty()),
         PGDG_REPO => Ok(platform.postgres_major_installed().is_some()),
         REDIS_REPO => Ok(crate::redis::install::installed(platform)
-            || !platform.installed_packages(&["redis"])?.is_empty()),
+            || !platform
+                .installed_packages(&["redis", "redis-server"])?
+                .is_empty()),
         _ => Ok(false),
+    }
+}
+
+fn has_ferrum_software(platform: &dyn Platform, name: &str) -> anyhow::Result<bool> {
+    Ok(has_source(platform, name)? && software_installed(platform, name)?)
+}
+
+fn installed_package_labels(platform: &dyn Platform) -> anyhow::Result<Vec<&'static str>> {
+    let mut labels = Vec::new();
+    if has_ferrum_software(platform, NGINX_REPO)? {
+        labels.push("nginx");
+    }
+    if has_ferrum_software(platform, PGDG_REPO)? {
+        labels.push("PostgreSQL");
+    }
+    if has_ferrum_software(platform, REDIS_REPO)? {
+        labels.push("Redis");
+    }
+    Ok(labels)
+}
+
+fn upgrade_nginx(platform: &dyn Platform) -> anyhow::Result<()> {
+    if !has_ferrum_software(platform, NGINX_REPO)? {
+        return Ok(());
+    }
+    platform.upgrade_packages(&["nginx"])?;
+    platform.service(ServiceAction::Restart, NGINX_UNIT)?;
+    Ok(())
+}
+
+fn upgrade_postgres(platform: &dyn Platform) -> anyhow::Result<()> {
+    if !has_source(platform, PGDG_REPO)? {
+        return Ok(());
+    }
+    let Some(major) = platform.postgres_major_installed() else {
+        return Ok(());
+    };
+    let mut packages = vec![
+        crate::postgres::install::package(major),
+        format!("postgresql-client-{major}"),
+    ];
+    let ext_candidates: Vec<String> = crate::postgres::PACKAGED
+        .iter()
+        .map(|(_, suffix)| crate::postgres::install::extension_package(major, suffix))
+        .collect();
+    let ext_refs: Vec<&str> = ext_candidates.iter().map(String::as_str).collect();
+    if !ext_refs.is_empty() {
+        packages.extend(platform.installed_packages(&ext_refs)?);
+    }
+    let refs: Vec<&str> = packages.iter().map(String::as_str).collect();
+    platform.upgrade_packages(&refs)?;
+    platform.service(ServiceAction::Restart, &pg_cluster_unit(major))?;
+    Ok(())
+}
+
+async fn upgrade_redis(state: &State, platform: Arc<dyn Platform>) -> anyhow::Result<()> {
+    let units: Vec<String> = crate::redis::list(state)
+        .await?
+        .into_iter()
+        .map(|instance| crate::redis::unit_name(&instance.app_slug))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        if !has_ferrum_software(platform.as_ref(), REDIS_REPO)? {
+            return Ok(());
+        }
+        platform.upgrade_packages(&["redis", "redis-server", "redis-tools"])?;
+        for unit in &units {
+            platform.service(ServiceAction::Restart, unit)?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+async fn icu_for_dotnet(
+    state: &State,
+    platform: Arc<dyn Platform>,
+    release: &'static KnownRelease,
+) -> anyhow::Result<()> {
+    let dotnet_apps: Vec<crate::apps::App> = crate::apps::list(state)
+        .await?
+        .into_iter()
+        .filter(|app| app.runtime == RuntimeKind::Dotnet || app.toolchain == RuntimeKind::Dotnet)
+        .collect();
+    if dotnet_apps.is_empty() {
+        return Ok(());
+    }
+    let units: Vec<String> = dotnet_apps
+        .iter()
+        .filter(|app| app.current_release_id.is_some())
+        .flat_map(|app| app.command_processes().map(move |p| p.unit_name(&app.slug)))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        if platform.installed_packages(&[release.icu])?.is_empty() {
+            platform.install_packages(&[release.icu])?;
+        }
+        for unit in &units {
+            let _ = platform.service(ServiceAction::ResetFailed, unit);
+            platform.service(ServiceAction::Restart, unit)?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+fn ufw_conf_enabled(text: &str) -> bool {
+    let mut enabled = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=')
+            && key.trim() == "ENABLED"
+        {
+            let value = value.split('#').next().unwrap_or("").trim();
+            let value = value.trim_matches(['"', '\'']);
+            enabled = value.eq_ignore_ascii_case("yes");
+        }
+    }
+    enabled
+}
+
+fn check_firewall(platform: &dyn Platform) -> anyhow::Result<()> {
+    let status = platform.ufw_status();
+    let enabled = platform
+        .read_file(Path::new(UFW_CONF))?
+        .is_some_and(|text| ufw_conf_enabled(&text));
+    if !enabled {
+        return Ok(());
+    }
+    match status {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => anyhow::bail!("ufw is configured as enabled but reports inactive"),
+        Err(err) => {
+            Err(anyhow::Error::new(err)
+                .context("ufw is configured as enabled but could not be read"))
+        }
     }
 }
 
@@ -531,6 +784,11 @@ mod tests {
                 (Step::PostgresSource, StepState::Pending),
                 (Step::RedisSource, StepState::Pending),
                 (Step::BrokenSourceLines, StepState::Pending),
+                (Step::NginxUpgrade, StepState::Pending),
+                (Step::PostgresUpgrade, StepState::Pending),
+                (Step::RedisUpgrade, StepState::Pending),
+                (Step::IcuForDotnet, StepState::Pending),
+                (Step::Firewall, StepState::Pending),
             ]
         );
         assert_eq!(
@@ -681,7 +939,11 @@ mod tests {
             vec![
                 Step::NginxSource,
                 Step::RedisSource,
-                Step::BrokenSourceLines
+                Step::BrokenSourceLines,
+                Step::NginxUpgrade,
+                Step::RedisUpgrade,
+                Step::IcuForDotnet,
+                Step::Firewall,
             ]
         );
         assert_eq!(outcome.failed.len(), 1);
@@ -698,6 +960,11 @@ mod tests {
         ));
         assert_eq!(saved.steps[2], (Step::RedisSource, StepState::Done));
         assert_eq!(saved.steps[3], (Step::BrokenSourceLines, StepState::Done));
+        assert_eq!(saved.steps[4], (Step::NginxUpgrade, StepState::Done));
+        assert_eq!(saved.steps[5], (Step::PostgresUpgrade, StepState::Pending));
+        assert_eq!(saved.steps[6], (Step::RedisUpgrade, StepState::Done));
+        assert_eq!(saved.steps[7], (Step::IcuForDotnet, StepState::Done));
+        assert_eq!(saved.steps[8], (Step::Firewall, StepState::Done));
         assert_eq!(
             stored_release(&state).await.unwrap().as_deref(),
             Some("noble")
@@ -1134,6 +1401,338 @@ mod tests {
         assert!(
             key < update,
             "key refresh must precede apt_update: {calls:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_upgrade_upgrades_only_the_installed_major_and_restarts_once() {
+        let (_d, state) = state().await;
+        let p = Arc::new(FakePlatform::new());
+        p.write_file(
+            &apt_list_path("pgdg"),
+            "deb [signed-by=/etc/apt/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt resolute-pgdg main\n",
+            0o644,
+        )
+        .unwrap();
+        p.set_postgres_major(16);
+        p.answer_installed(&[
+            "postgresql-16",
+            "postgresql-client-16",
+            "postgresql-16-pgvector",
+        ]);
+
+        step(
+            &state,
+            p.clone(),
+            release("resolute"),
+            Step::PostgresUpgrade,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            p.calls_matching("upgrade_packages"),
+            vec![
+                "upgrade_packages postgresql-16 postgresql-client-16 postgresql-16-pgvector"
+                    .to_string()
+            ]
+        );
+        assert!(p.calls_matching("install_packages").is_empty());
+        assert_eq!(
+            p.calls_matching("service restart"),
+            vec!["service restart postgresql@16-main".to_string()]
+        );
+
+        let without_ext = Arc::new(FakePlatform::new());
+        without_ext
+            .write_file(
+                &apt_list_path("pgdg"),
+                "deb [signed-by=/etc/apt/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt resolute-pgdg main\n",
+                0o644,
+            )
+            .unwrap();
+        without_ext.set_postgres_major(16);
+
+        step(
+            &state,
+            without_ext.clone(),
+            release("resolute"),
+            Step::PostgresUpgrade,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            without_ext.calls_matching("upgrade_packages"),
+            vec!["upgrade_packages postgresql-16 postgresql-client-16".to_string()]
+        );
+        assert_eq!(
+            without_ext.calls_matching("service restart"),
+            vec!["service restart postgresql@16-main".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn nginx_upgrade_is_done_with_no_apt_call_without_nginx_org_nginx() {
+        let (_d, state) = state().await;
+        let absent = Arc::new(FakePlatform::new());
+        step(
+            &state,
+            absent.clone(),
+            release("resolute"),
+            Step::NginxUpgrade,
+        )
+        .await
+        .unwrap();
+        assert!(absent.calls().is_empty());
+
+        let distro_only = Arc::new(FakePlatform::new());
+        distro_only.answer_installed(&["nginx"]);
+        step(
+            &state,
+            distro_only.clone(),
+            release("resolute"),
+            Step::NginxUpgrade,
+        )
+        .await
+        .unwrap();
+        assert!(distro_only.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_postgres_source_keeps_postgres_upgrade_pending_until_the_next_start() {
+        let (_d, state) = state().await;
+        let p = Arc::new(FakePlatform::new());
+        p.write_file(&keyring_path("pgdg"), "pgdg-key", 0o644)
+            .unwrap();
+        p.write_file(
+            &apt_sources_path("pgdg"),
+            &disabled_sources(
+                "https://apt.postgresql.org/pub/repos/apt",
+                "noble-pgdg",
+                "main",
+            ),
+            0o644,
+        )
+        .unwrap();
+        p.set_postgres_major(16);
+        state.set_setting(RELEASE_KEY, "noble").await.unwrap();
+        p.fail_next("write_apt_source pgdg");
+
+        let first = run(&state, p.clone(), &gate_for("resolute")).await.unwrap();
+        assert_eq!(first.failed.len(), 1);
+        assert_eq!(first.failed[0].0, Step::PostgresSource);
+        assert!(p.calls_matching("upgrade_packages").is_empty());
+        assert!(p.calls_matching("service restart").is_empty());
+        let saved = current(&state).await.unwrap().unwrap();
+        assert!(
+            saved
+                .steps
+                .iter()
+                .any(|(s, st)| { *s == Step::PostgresUpgrade && *st == StepState::Pending })
+        );
+        assert_eq!(
+            stored_release(&state).await.unwrap().as_deref(),
+            Some("noble")
+        );
+
+        let before_retry = p.calls().len();
+        let second = run(&state, p.clone(), &gate_for("resolute")).await.unwrap();
+        assert!(second.failed.is_empty());
+        assert!(second.done.contains(&Step::PostgresSource));
+        assert!(second.done.contains(&Step::PostgresUpgrade));
+        assert_eq!(current(&state).await.unwrap(), None);
+        assert_eq!(
+            stored_release(&state).await.unwrap().as_deref(),
+            Some("resolute")
+        );
+
+        let retry_calls = &p.calls()[before_retry..];
+        let write = retry_calls
+            .iter()
+            .position(|c| c.starts_with("write_apt_source pgdg "))
+            .unwrap();
+        let update = retry_calls.iter().position(|c| c == "apt_update").unwrap();
+        let upgrade = retry_calls
+            .iter()
+            .position(|c| c == "upgrade_packages postgresql-16 postgresql-client-16")
+            .unwrap();
+        let restart = retry_calls
+            .iter()
+            .position(|c| c == "service restart postgresql@16-main")
+            .unwrap();
+        assert!(
+            write < update && update < upgrade && upgrade < restart,
+            "{retry_calls:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn icu_step_installs_the_releases_icu_and_restarts_only_dotnet_apps() {
+        let (_d, state) = state().await;
+        let p = Arc::new(FakePlatform::new());
+
+        let mut bun_new = new_app("site", &[("/", "main", false)]);
+        bun_new.runtime = RuntimeKind::Bun;
+        bun_new.toolchain = RuntimeKind::Bun;
+        bun_new.runtime_version = "1.2.3".into();
+        let bun_app = crate::apps::create(&state, bun_new).await.unwrap();
+        let bun_rel = crate::deploy::releases::record(
+            &state,
+            &bun_app,
+            Path::new("/var/lib/ferrum/apps/site/releases/r1"),
+            "main",
+            "1111111111111111111111111111111111111111",
+            None,
+        )
+        .await
+        .unwrap();
+        crate::deploy::releases::set_current(&state, &bun_app.id, Some(&bun_rel.id))
+            .await
+            .unwrap();
+
+        step(&state, p.clone(), release("resolute"), Step::IcuForDotnet)
+            .await
+            .unwrap();
+        assert!(p.calls().is_empty());
+
+        let mut dotnet_new = new_app("api", &[("/", "main", false)]);
+        dotnet_new.runtime = RuntimeKind::Dotnet;
+        dotnet_new.toolchain = RuntimeKind::Dotnet;
+        dotnet_new.runtime_version = "10.0".into();
+        dotnet_new.processes = vec![NewProcess::web("dotnet out/Api.dll", None)];
+        let dotnet_app = crate::apps::create(&state, dotnet_new).await.unwrap();
+        let dotnet_rel = crate::deploy::releases::record(
+            &state,
+            &dotnet_app,
+            Path::new("/var/lib/ferrum/apps/api/releases/r1"),
+            "main",
+            "2222222222222222222222222222222222222222",
+            None,
+        )
+        .await
+        .unwrap();
+        crate::deploy::releases::set_current(&state, &dotnet_app.id, Some(&dotnet_rel.id))
+            .await
+            .unwrap();
+
+        step(&state, p.clone(), release("resolute"), Step::IcuForDotnet)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            p.calls_matching("install_packages"),
+            vec!["install_packages libicu78".to_string()]
+        );
+        assert_eq!(
+            p.calls_matching("service restart"),
+            vec!["service restart ferrum-app-api-web".to_string()]
+        );
+        let calls = p.calls();
+        let install = calls
+            .iter()
+            .position(|c| c == "install_packages libicu78")
+            .unwrap();
+        let restart = calls
+            .iter()
+            .position(|c| c == "service restart ferrum-app-api-web")
+            .unwrap();
+        assert!(install < restart, "{calls:#?}");
+    }
+
+    #[tokio::test]
+    async fn firewall_step_fails_when_configured_enabled_but_inactive_or_unreadable() {
+        let (_d, state) = state().await;
+
+        let inactive = Arc::new(FakePlatform::new());
+        inactive
+            .write_file(Path::new(UFW_CONF), "ENABLED=yes\nLOGLEVEL=low\n", 0o644)
+            .unwrap();
+        let err = step(
+            &state,
+            inactive.clone(),
+            release("resolute"),
+            Step::Firewall,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("inactive"), "{err:#}");
+        assert_eq!(inactive.calls_matching("ufw_status").len(), 1);
+
+        let unreadable = Arc::new(FakePlatform::new());
+        unreadable
+            .write_file(Path::new(UFW_CONF), "ENABLED=yes\n", 0o644)
+            .unwrap();
+        unreadable.fail_next("ufw_status");
+        assert!(
+            step(
+                &state,
+                unreadable.clone(),
+                release("resolute"),
+                Step::Firewall
+            )
+            .await
+            .is_err()
+        );
+
+        let active = Arc::new(FakePlatform::new());
+        active
+            .write_file(Path::new(UFW_CONF), "ENABLED=yes\n", 0o644)
+            .unwrap();
+        active.set_ufw(Some(Vec::new()));
+        step(&state, active.clone(), release("resolute"), Step::Firewall)
+            .await
+            .unwrap();
+        assert_eq!(active.calls_matching("ufw_status").len(), 1);
+
+        let disabled = Arc::new(FakePlatform::new());
+        disabled
+            .write_file(Path::new(UFW_CONF), "ENABLED=no\n", 0o644)
+            .unwrap();
+        step(
+            &state,
+            disabled.clone(),
+            release("resolute"),
+            Step::Firewall,
+        )
+        .await
+        .unwrap();
+        assert_eq!(disabled.calls_matching("ufw_status").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_postgres_upgrade_notifies_the_step_and_error() {
+        let (_d, state) = state().await;
+        let p = Arc::new(FakePlatform::new());
+        p.write_file(&keyring_path("pgdg"), "pgdg-key", 0o644)
+            .unwrap();
+        p.write_file(
+            &apt_sources_path("pgdg"),
+            &disabled_sources(
+                "https://apt.postgresql.org/pub/repos/apt",
+                "noble-pgdg",
+                "main",
+            ),
+            0o644,
+        )
+        .unwrap();
+        p.set_postgres_major(16);
+        state.set_setting(RELEASE_KEY, "noble").await.unwrap();
+        p.fail_next("upgrade_packages postgresql-16");
+
+        let outcome = run(&state, p.clone(), &gate_for("resolute")).await.unwrap();
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].0, Step::PostgresUpgrade);
+        let error = &outcome.failed[0].1;
+
+        let listed = events::list(&state, 10, false).await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:#?}");
+        assert_eq!(listed[0].kind, Kind::UbuntuUpgrade.as_str());
+        assert_eq!(
+            listed[0].sentence,
+            format!(
+                "Ubuntu 26.04 upgrade: PostgreSQL upgrade failed — {error}. Ferrum will try again at its next start."
+            )
         );
     }
 }

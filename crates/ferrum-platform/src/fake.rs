@@ -391,6 +391,13 @@ impl Platform for FakePlatform {
         Ok(())
     }
 
+    fn upgrade_packages(&self, names: &[&str]) -> Result<(), PlatformError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        self.record(format!("upgrade_packages {}", names.join(" ")))
+    }
+
     fn installed_packages(&self, names: &[&str]) -> Result<Vec<String>, PlatformError> {
         let inner = self.inner.lock().unwrap();
         Ok(names

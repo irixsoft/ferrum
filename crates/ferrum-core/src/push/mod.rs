@@ -441,4 +441,23 @@ mod tests {
         assert!(unregister(&state, &saeed.id, &sub.endpoint).await.unwrap());
         assert!(list_for(&state, &saeed.id).await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn a_user_with_no_stored_prefs_gets_ubuntu_upgrade_on() {
+        let (_d, state) = state().await;
+        let user = users::create(&state, "Saeed").await.unwrap();
+        let prefs = get_prefs(&state, &user.id).await.unwrap();
+        assert_eq!(prefs.get("ubuntu_upgrade"), Some(&true));
+
+        set_pref(&state, &user.id, "ubuntu_upgrade", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_prefs(&state, &user.id)
+                .await
+                .unwrap()
+                .get("ubuntu_upgrade"),
+            Some(&false)
+        );
+    }
 }
