@@ -1021,9 +1021,15 @@ mod tests {
     }
 
     async fn recorded(state: &State, kind: RuntimeKind, version: &str) {
-        record(state, kind, version, &Store::default().dir(kind, version), 1)
-            .await
-            .unwrap();
+        record(
+            state,
+            kind,
+            version,
+            &Store::default().dir(kind, version),
+            1,
+        )
+        .await
+        .unwrap();
     }
 
     async fn ledger(state: &State) -> App {
