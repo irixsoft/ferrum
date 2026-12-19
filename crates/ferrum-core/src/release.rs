@@ -3,7 +3,7 @@ use ferrum_platform::{KnownRelease, Platform, known_release, parse_os_release};
 use serde::{Serialize, Serializer};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub fn banner_sentence(version: &str) -> String {
     format!(
@@ -70,20 +70,26 @@ pub enum ReleaseError {
 }
 
 #[derive(Clone)]
-pub struct Gate(Arc<(HostRelease, RwLock<()>)>);
+pub struct Gate {
+    release: Arc<HostRelease>,
+    lock: Arc<RwLock<()>>,
+}
 
 impl Gate {
     pub fn new(release: HostRelease) -> Self {
-        Self(Arc::new((release, RwLock::new(()))))
+        Self {
+            release: Arc::new(release),
+            lock: Arc::new(RwLock::new(())),
+        }
     }
 
     pub fn release(&self) -> &HostRelease {
-        &self.0.0
+        &self.release
     }
 
     pub fn known(&self) -> Result<&'static KnownRelease, ReleaseError> {
-        self.0.0.known.ok_or_else(|| ReleaseError::Unknown {
-            sentence: banner_sentence(&self.0.0.version),
+        self.release.known.ok_or_else(|| ReleaseError::Unknown {
+            sentence: banner_sentence(&self.release.version),
         })
     }
 
@@ -91,12 +97,20 @@ impl Gate {
         &self,
     ) -> Result<(RwLockReadGuard<'_, ()>, &'static KnownRelease), ReleaseError> {
         let release = self.known()?;
-        let guard = self.0.1.read().await;
+        let guard = self.lock.read().await;
         Ok((guard, release))
     }
 
+    pub async fn settled(&self) {
+        let _ = self.lock.read().await;
+    }
+
     pub async fn repairing(&self) -> RwLockWriteGuard<'_, ()> {
-        self.0.1.write().await
+        self.lock.write().await
+    }
+
+    pub async fn acquire_repair(&self) -> OwnedRwLockWriteGuard<()> {
+        self.lock.clone().write_owned().await
     }
 }
 

@@ -39,6 +39,7 @@ impl Deployer {
             }
             let _ = opened.send(true);
             while let Some(id) = rx.recv().await {
+                worker.gate.settled().await;
                 let waiting = by_id(&worker.state, &id)
                     .await
                     .ok()

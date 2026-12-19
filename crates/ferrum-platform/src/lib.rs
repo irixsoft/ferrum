@@ -143,6 +143,15 @@ pub struct KeyFingerprint {
     pub accounts: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AptSource {
+    pub name: String,
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub suite: Option<String>,
+    pub signed_by: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
     #[error("{cmd} exited with {code}: {stderr}")]
@@ -196,6 +205,10 @@ pub trait Platform: Send + Sync {
     fn installed_packages(&self, names: &[&str]) -> Result<Vec<String>, PlatformError>;
     fn remove_packages(&self, names: &[&str]) -> Result<(), PlatformError>;
     fn add_apt_repo(&self, name: &str, key_url: &str, line: &str) -> Result<(), PlatformError>;
+    fn apt_sources(&self) -> Result<Vec<AptSource>, PlatformError>;
+    fn write_apt_source(&self, name: &str, line: &str) -> Result<(), PlatformError>;
+    fn fetch_apt_key(&self, name: &str, key_url: &str) -> Result<(), PlatformError>;
+    fn apt_update(&self) -> Result<(), PlatformError>;
     fn service(&self, action: ServiceAction, unit: &str) -> Result<(), PlatformError>;
     fn service_is_active(&self, unit: &str) -> bool;
     /// Whether anything on the host, Ferrum's or not, already listens on the port.

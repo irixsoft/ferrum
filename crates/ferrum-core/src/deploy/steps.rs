@@ -62,9 +62,7 @@ impl Job {
     }
 
     pub async fn pipeline(&mut self) -> anyhow::Result<Outcome> {
-        if self.ctx.gate.release().known.is_some() {
-            let _ = self.ctx.gate.apt().await;
-        }
+        self.ctx.gate.settled().await;
         if self.deploy.trigger == Trigger::Rollback {
             return self.rollback().await;
         }

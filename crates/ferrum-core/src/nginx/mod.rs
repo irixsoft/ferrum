@@ -1,7 +1,7 @@
 pub mod custom;
 
 use crate::{ACME_ROOT, SOCKET_PATH, acme};
-use ferrum_platform::ubuntu::{NGINX_CONF_DIR, NGINX_UNIT};
+use ferrum_platform::ubuntu::{NGINX_CONF_DIR, NGINX_UNIT, nginx_repo_line};
 use ferrum_platform::{KnownRelease, Platform, PlatformError, ServiceAction};
 use std::path::{Path, PathBuf};
 
@@ -22,14 +22,7 @@ pub fn install(
     platform: &dyn Platform,
     release: &'static KnownRelease,
 ) -> Result<(), PlatformError> {
-    platform.add_apt_repo(
-        "nginx",
-        REPO_KEY_URL,
-        &format!(
-            "https://nginx.org/packages/ubuntu {} nginx",
-            release.codename
-        ),
-    )?;
+    platform.add_apt_repo("nginx", REPO_KEY_URL, &nginx_repo_line(release.codename))?;
     platform.install_packages(&["nginx"])?;
     platform.write_file(&acme_conf_path(), ACME_CONF, 0o644)?;
     platform.nginx_test()?;
