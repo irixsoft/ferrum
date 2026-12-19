@@ -46,6 +46,7 @@ pub const APT_AUTO_UPGRADES: &str = "/etc/apt/apt.conf.d/20auto-upgrades";
 pub const RULES_V4: &str = "/etc/iptables/rules.v4";
 pub const RULES_V6: &str = "/etc/iptables/rules.v6";
 pub const NETFILTER_PERSISTENT_UNIT: &str = "netfilter-persistent";
+pub const UFW_CONF: &str = "/etc/ufw/ufw.conf";
 pub const UFW_BEFORE_RULES: &str = "/etc/ufw/before.rules";
 pub const UFW_BEFORE6_RULES: &str = "/etc/ufw/before6.rules";
 pub const NGINX_USER: &str = "nginx";
@@ -1104,6 +1105,27 @@ impl Platform for Ubuntu {
             "-y",
             "-o",
             "DPkg::Lock::Timeout=120",
+            "--no-install-recommends",
+        ];
+        argv.extend_from_slice(names);
+        exec::run_env(&argv, &APT_ENV).map(|_| ())
+    }
+
+    fn upgrade_packages(&self, names: &[&str]) -> Result<(), PlatformError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut argv = vec![
+            "apt-get",
+            "install",
+            "-y",
+            "--only-upgrade",
+            "-o",
+            "DPkg::Lock::Timeout=120",
+            "-o",
+            "Dpkg::Options::=--force-confdef",
+            "-o",
+            "Dpkg::Options::=--force-confold",
             "--no-install-recommends",
         ];
         argv.extend_from_slice(names);
