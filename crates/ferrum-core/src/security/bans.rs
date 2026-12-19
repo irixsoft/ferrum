@@ -23,6 +23,7 @@ const PURGE_LOCAL: &str = "[Definition]\ndbpurgeage = 1w\n";
 
 /// Serializes jail-file writes so check-and-restore never races another write.
 static WRITES: Mutex<()> = Mutex::new(());
+static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
@@ -277,17 +278,20 @@ pub async fn start(state: &State, platform: &dyn Platform) -> anyhow::Result<()>
     if !platform.service_is_active(FAIL2BAN_UNIT) {
         return Ok(());
     }
-    let current = settings(state).await?;
-    let list = allowlist(state).await?;
-    match apply(platform, &current, &list) {
-        Ok(applied) => {
-            if applied.changed {
-                tracing::info!("fail2ban jail file refreshed");
+    {
+        let _changing = CHANGING.lock().await;
+        let current = settings(state).await?;
+        let list = allowlist(state).await?;
+        match apply(platform, &current, &list) {
+            Ok(applied) => {
+                if applied.changed {
+                    tracing::info!("fail2ban jail file refreshed");
+                }
             }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "refreshing the fail2ban jail file");
-            return Ok(());
+            Err(e) => {
+                tracing::warn!(error = %e, "refreshing the fail2ban jail file");
+                return Ok(());
+            }
         }
     }
     if let Some(sshd) = read_sshd(platform) {
@@ -304,6 +308,7 @@ pub(super) async fn sync_ssh_port(
     if !platform.service_is_active(FAIL2BAN_UNIT) {
         return Ok(());
     }
+    let _changing = CHANGING.lock().await;
     let Some(text) = platform.read_file(Path::new(FAIL2BAN_JAIL_LOCAL))? else {
         return Ok(());
     };
@@ -318,14 +323,15 @@ pub(super) async fn sync_ssh_port(
     Ok(())
 }
 
-/// Synchronous so a caller can put apt on a blocking thread; read settings and allowlist first.
-pub fn enable(
-    platform: &dyn Platform,
-    settings: &Settings,
-    allowlist: &[String],
-) -> anyhow::Result<()> {
+pub fn install(platform: &dyn Platform) -> anyhow::Result<()> {
     platform.install_packages(&[FAIL2BAN_UNIT])?;
-    apply(platform, settings, allowlist)?;
+    Ok(())
+}
+
+/// Reads the store only now, so settings and entries changed while apt ran are written too.
+pub async fn turn_on(state: &State, platform: &dyn Platform) -> anyhow::Result<()> {
+    let _changing = CHANGING.lock().await;
+    apply(platform, &settings(state).await?, &allowlist(state).await?)?;
     if !platform.service_is_active(FAIL2BAN_UNIT) {
         platform.service(ServiceAction::EnableNow, FAIL2BAN_UNIT)?;
     }
@@ -358,6 +364,7 @@ pub async fn save_settings(
     platform: &dyn Platform,
     new: &Settings,
 ) -> anyhow::Result<()> {
+    let _changing = CHANGING.lock().await;
     if !platform.service_is_active(FAIL2BAN_UNIT) {
         return Err(SecurityError::Fail2banOff.into());
     }
@@ -416,6 +423,7 @@ fn network_form(text: &str) -> Option<String> {
 pub async fn allow(state: &State, platform: &dyn Platform, text: &str) -> anyhow::Result<()> {
     let text = text.trim();
     let entry = network_form(text).ok_or_else(|| SecurityError::BadEntry(text.to_string()))?;
+    let _changing = CHANGING.lock().await;
     let mut list = allowlist(state).await?;
     if list.contains(&entry) {
         return Ok(());
@@ -427,6 +435,7 @@ pub async fn allow(state: &State, platform: &dyn Platform, text: &str) -> anyhow
 pub async fn disallow(state: &State, platform: &dyn Platform, text: &str) -> anyhow::Result<()> {
     let text = text.trim();
     let entry = network_form(text).unwrap_or_else(|| text.to_string());
+    let _changing = CHANGING.lock().await;
     let mut list = allowlist(state).await?;
     let before = list.len();
     list.retain(|e| *e != entry);
@@ -436,7 +445,7 @@ pub async fn disallow(state: &State, platform: &dyn Platform, text: &str) -> any
     store_allowlist(state, platform, &list).await
 }
 
-/// While fail2ban is off the list is only stored; `enable` writes it into the jail file.
+/// While fail2ban is off the list is only stored; `turn_on` writes it into the jail file.
 async fn store_allowlist(
     state: &State,
     platform: &dyn Platform,
@@ -595,12 +604,14 @@ logpath = /var/log/nginx/*error.log
         assert_eq!(p.calls_matching("service reload fail2ban").len(), 2);
     }
 
-    #[test]
-    fn enabling_installed_but_inactive_fail2ban_writes_and_starts_without_reloading() {
+    #[tokio::test]
+    async fn enabling_installed_but_inactive_fail2ban_writes_and_starts_without_reloading() {
+        let (_d, state) = state().await;
         let p = FakePlatform::new();
         p.answer_installed(&[FAIL2BAN_UNIT]);
 
-        enable(&p, &Settings::default(), &[]).unwrap();
+        install(&p).unwrap();
+        turn_on(&state, &p).await.unwrap();
 
         let calls = p.calls();
         let wrote = calls
@@ -712,9 +723,10 @@ logpath = /var/log/nginx/*error.log
             password_auth: true,
         });
         assert!(!status(&state, &p).await.unwrap().on);
-        enable(&p, &Settings::default(), &allowlist(&state).await.unwrap()).unwrap();
+        install(&p).unwrap();
+        turn_on(&state, &p).await.unwrap();
         let calls = p.calls();
-        let install = calls
+        let installed = calls
             .iter()
             .position(|c| c == "install_packages fail2ban")
             .unwrap();
@@ -726,14 +738,19 @@ logpath = /var/log/nginx/*error.log
             .iter()
             .position(|c| c == "service enable-now fail2ban")
             .unwrap();
-        assert!(install < wrote && wrote < started, "{calls:#?}");
+        assert!(installed < wrote && wrote < started, "{calls:#?}");
         assert!(
             p.written(FAIL2BAN_JAIL_LOCAL)
                 .unwrap()
                 .contains("port = 2222")
         );
         p.set_active("fail2ban");
-        enable(&p, &Settings::default(), &["203.0.113.9".into()]).unwrap();
+        state
+            .set_setting(ALLOWLIST_KEY, "203.0.113.9")
+            .await
+            .unwrap();
+        install(&p).unwrap();
+        turn_on(&state, &p).await.unwrap();
         assert!(p.calls().contains(&"service reload fail2ban".to_string()));
     }
 
@@ -882,12 +899,30 @@ logpath = /var/log/nginx/*error.log
         assert!(p.calls_matching("write_file").is_empty());
         assert!(p.calls_matching("fail2ban_check").is_empty());
 
-        let list = allowlist(&state).await.unwrap();
-        enable(&p, &settings(&state).await.unwrap(), &list).unwrap();
+        install(&p).unwrap();
+        turn_on(&state, &p).await.unwrap();
         assert!(
             p.written(FAIL2BAN_JAIL_LOCAL)
                 .unwrap()
                 .contains("ignoreip = 127.0.0.1/8 ::1 203.0.113.0/24\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_allowlisted_while_fail2ban_installs_is_in_the_file_it_starts_with() {
+        let (_d, state) = state().await;
+        let p = FakePlatform::new();
+        install(&p).unwrap();
+        allow(&state, &p, "203.0.113.7/24").await.unwrap();
+        turn_on(&state, &p).await.unwrap();
+        assert!(
+            p.written(FAIL2BAN_JAIL_LOCAL)
+                .unwrap()
+                .contains("ignoreip = 127.0.0.1/8 ::1 203.0.113.0/24\n")
+        );
+        assert!(
+            p.calls()
+                .contains(&"service enable-now fail2ban".to_string())
         );
     }
 

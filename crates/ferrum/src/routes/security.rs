@@ -157,11 +157,12 @@ async fn enable_fail2ban(
     caller: Caller,
 ) -> ApiResult<(StatusCode, Json<View>)> {
     caller.person()?;
-    let settings = bans::settings(&app.db).await?;
-    let allowlist = bans::allowlist(&app.db).await?;
+    let db = app.db.clone();
     let platform = app.platform.clone();
+    let runtime = tokio::runtime::Handle::current();
     start(&app, Job::Fail2ban, "fail2ban", move || {
-        bans::enable(platform.as_ref(), &settings, &allowlist)
+        bans::install(platform.as_ref())?;
+        runtime.block_on(bans::turn_on(&db, platform.as_ref()))
     })?;
     accepted(&app).await
 }
