@@ -23,7 +23,7 @@ export function rows({ github, postgres, security, users, me }: ChecklistInput):
     { id: "github", label: "Connect GitHub", done: github?.connected === true },
     { id: "postgres", label: "Install PostgreSQL", done: postgres?.installed === true },
     { id: "firewall", label: "Enable the firewall", done: security?.firewall.enabled === true },
-    { id: "fail2ban", label: "Enable fail2ban", done: security?.bans.installed === true },
+    { id: "fail2ban", label: "Enable fail2ban", done: security?.bans.on === true },
     { id: "updates", label: "Enable security updates", done: security?.updates.enabled === true },
     { id: "passkey", label: "Add a second passkey", done: (mine?.passkeys.length ?? 0) >= 2 },
   ];

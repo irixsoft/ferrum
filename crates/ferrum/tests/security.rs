@@ -17,7 +17,7 @@ async fn the_firewall_reads_the_ssh_port_first_and_refuses_a_second_enable() {
     assert_eq!(before.status, StatusCode::OK, "{}", before.json);
     assert_eq!(before.json["firewall"]["enabled"], false);
     assert_eq!(before.json["firewall"]["ssh_port"], 2222);
-    assert_eq!(before.json["bans"]["installed"], false);
+    assert_eq!(before.json["bans"]["on"], false);
     assert_eq!(before.json["updates"]["enabled"], false);
     assert_eq!(before.json["ssh"]["port"], 2222);
     assert_eq!(before.json["ssh"]["password_auth"], true);
@@ -154,7 +154,7 @@ async fn fail2ban_is_enabled_bans_are_listed_unbanned_and_addresses_allowlisted(
     h.platform.ban("sshd", "45.148.10.87");
     h.platform.ban("nginx-botsearch", "45.148.10.87");
     let listed = h.get_with_cookie("/api/security", &cookie).await;
-    assert_eq!(listed.json["bans"]["installed"], true);
+    assert_eq!(listed.json["bans"]["on"], true);
     assert_eq!(listed.json["bans"]["jails"].as_array().unwrap().len(), 2);
     let banned = listed.json["bans"]["banned"].as_array().unwrap();
     assert_eq!(banned.len(), 2);
@@ -176,7 +176,7 @@ async fn fail2ban_is_enabled_bans_are_listed_unbanned_and_addresses_allowlisted(
         .post_with_cookie("/api/security/allowlist", r#"{"ip":"home"}"#, &cookie)
         .await;
     assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.json);
-    assert_eq!(bad.json["error"], "home is not an IP address.");
+    assert_eq!(bad.json["error"], "home is not an IP address or range.");
     let good = h
         .post_with_cookie(
             "/api/security/allowlist",
@@ -184,7 +184,11 @@ async fn fail2ban_is_enabled_bans_are_listed_unbanned_and_addresses_allowlisted(
             &cookie,
         )
         .await;
-    assert_eq!(good.status, StatusCode::NO_CONTENT, "{}", good.json);
+    assert_eq!(good.status, StatusCode::OK, "{}", good.json);
+    assert_eq!(
+        good.json["bans"]["allowlist"],
+        serde_json::json!(["203.0.113.9"])
+    );
     let jail = h.platform.written(FAIL2BAN_JAIL_LOCAL).unwrap();
     assert!(
         jail.contains("ignoreip = 127.0.0.1/8 ::1 203.0.113.9\n"),
@@ -194,10 +198,123 @@ async fn fail2ban_is_enabled_bans_are_listed_unbanned_and_addresses_allowlisted(
         h.platform.calls_matching("service reload fail2ban").len(),
         1
     );
-    let listed = h.get_with_cookie("/api/security", &cookie).await;
+
+    let range = h
+        .post_with_cookie(
+            "/api/security/allowlist",
+            r#"{"ip":"203.0.113.7/24"}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(range.status, StatusCode::OK, "{}", range.json);
     assert_eq!(
-        listed.json["bans"]["allowlist"],
+        range.json["bans"]["allowlist"],
+        serde_json::json!(["203.0.113.9", "203.0.113.0/24"])
+    );
+    let removed = h
+        .delete_with_cookie("/api/security/allowlist/203.0.113.0%2F24", &cookie)
+        .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.json);
+    assert_eq!(
+        removed.json["bans"]["allowlist"],
         serde_json::json!(["203.0.113.9"])
+    );
+    assert!(
+        h.platform
+            .written(FAIL2BAN_JAIL_LOCAL)
+            .unwrap()
+            .contains("ignoreip = 127.0.0.1/8 ::1 203.0.113.9\n")
+    );
+}
+
+const SETTINGS: &str = "/api/security/fail2ban/settings";
+const FIVE_IN_AN_HOUR: &str =
+    r#"{"failures":5,"window":"1h","first_ban":"1d","repeat_offenders":false}"#;
+
+#[tokio::test]
+async fn saving_settings_while_fail2ban_is_off_is_refused() {
+    let (h, cookie) = signed_in().await;
+    let res = h.put_with_cookie(SETTINGS, FIVE_IN_AN_HOUR, &cookie).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.json);
+    assert_eq!(res.json["error"], "fail2ban is off; turn it on first.");
+    assert!(h.platform.calls_matching("write_file").is_empty());
+    let view = h.get_with_cookie("/api/security", &cookie).await;
+    assert_eq!(view.json["bans"]["on"], false);
+    assert_eq!(view.json["bans"]["settings"]["failures"], 3);
+}
+
+#[tokio::test]
+async fn a_settings_save_with_21_failures_is_rejected_and_nothing_is_stored_or_written() {
+    let (h, cookie) = signed_in().await;
+    h.platform.set_active("fail2ban");
+    let res = h
+        .put_with_cookie(
+            SETTINGS,
+            r#"{"failures":21,"window":"1h","first_ban":"1d","repeat_offenders":false}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.json);
+    assert!(h.platform.calls_matching("write_file").is_empty());
+    assert!(h.platform.calls_matching("fail2ban_check").is_empty());
+    let view = h.get_with_cookie("/api/security", &cookie).await;
+    assert_eq!(view.json["bans"]["settings"]["failures"], 3);
+
+    let saved = h.put_with_cookie(SETTINGS, FIVE_IN_AN_HOUR, &cookie).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.json);
+    assert_eq!(
+        saved.json["bans"]["settings"],
+        serde_json::from_str::<serde_json::Value>(FIVE_IN_AN_HOUR).unwrap()
+    );
+    assert!(
+        h.platform
+            .written(FAIL2BAN_JAIL_LOCAL)
+            .unwrap()
+            .contains("maxretry = 5\n")
+    );
+}
+
+#[tokio::test]
+async fn a_write_token_is_refused_the_settings_save_and_an_allowlist_removal() {
+    let (h, cookie) = signed_in().await;
+    h.platform.set_active("fail2ban");
+    let added = h
+        .post_with_cookie(
+            "/api/security/allowlist",
+            r#"{"ip":"203.0.113.0/24"}"#,
+            &cookie,
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.json);
+    let before = h.get_with_cookie("/api/security", &cookie).await.json;
+    let calls = h.platform.calls();
+    let token = h.machine_token(false).await;
+
+    for body in [FIVE_IN_AN_HOUR, "", r#"{"failures":21}"#] {
+        let refused = h
+            .send(
+                Request::builder()
+                    .method("PUT")
+                    .uri(SETTINGS)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(refused.json["error"], "Sign in to the panel to do that.");
+    }
+    let removal = h
+        .delete_with_bearer("/api/security/allowlist/203.0.113.0%2F24", &token)
+        .await;
+    assert_eq!(removal.status, StatusCode::FORBIDDEN, "{}", removal.json);
+    assert_eq!(removal.json["error"], "Sign in to the panel to do that.");
+
+    assert_eq!(h.platform.calls(), calls);
+    assert_eq!(
+        h.get_with_cookie("/api/security", &cookie).await.json,
+        before
     );
 }
 

@@ -31,8 +31,10 @@ pub enum SecurityError {
         ROOT_AUTHORIZED_KEYS
     )]
     NoKeys,
-    #[error("{0} is not an IP address.")]
-    BadAddress(String),
+    #[error("{0} is not an IP address or range.")]
+    BadEntry(String),
+    #[error("fail2ban is off; turn it on first.")]
+    Fail2banOff,
     #[error("{0} is not banned.")]
     NotBanned(String),
     #[error("The host refused: {0}")]
@@ -57,10 +59,11 @@ pub struct RuleView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Bans {
-    pub installed: bool,
+    pub on: bool,
     pub jails: Vec<String>,
     pub banned: Vec<Ban>,
     pub allowlist: Vec<String>,
+    pub settings: bans::Settings,
 }
 
 #[derive(Debug, Clone, Serialize)]

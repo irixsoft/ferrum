@@ -181,7 +181,7 @@ pub async fn services(state: &State, platform: &dyn Platform) -> anyhow::Result<
         hardening_row(
             "fail2ban",
             bans::status(state, platform).await.map(|b| {
-                b.installed.then(|| {
+                b.on.then(|| {
                     format!(
                         "{}, {} banned",
                         plural(b.jails.len(), "jail"),
