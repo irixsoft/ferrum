@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", slug AS \"slug!\", name AS \"name!\", repository AS \"repository!\",\n                  git_ref AS \"git_ref!\", root AS \"root!\",\n                  runtime AS \"runtime!: RuntimeKind\", toolchain AS \"toolchain!: RuntimeKind\",\n                  runtime_version AS \"runtime_version!\", install_cmd, build_cmd, migrate_cmd,\n                  startup_budget_secs AS \"startup_budget_secs!\", cpu_percent AS \"cpu_percent!\",\n                  pause_for_migrations AS \"pause_for_migrations!: bool\",\n                  follow_repo_file AS \"follow_repo_file!: bool\", file_record,\n                  upload_limit AS \"upload_limit!\", current_release_id,\n                  created_at AS \"created_at!\", updated_at AS \"updated_at!\"\n           FROM apps ORDER BY name, slug",
+  "query": "SELECT id AS \"id!\", slug AS \"slug!\", name AS \"name!\", repository AS \"repository!\",\n                  repository_id, git_ref AS \"git_ref!\", root AS \"root!\",\n                  runtime AS \"runtime!: RuntimeKind\", toolchain AS \"toolchain!: RuntimeKind\",\n                  runtime_version AS \"runtime_version!\", install_cmd, build_cmd, migrate_cmd,\n                  startup_budget_secs AS \"startup_budget_secs!\", cpu_percent AS \"cpu_percent!\",\n                  pause_for_migrations AS \"pause_for_migrations!: bool\",\n                  follow_repo_file AS \"follow_repo_file!: bool\", file_record,\n                  upload_limit AS \"upload_limit!\", current_release_id,\n                  created_at AS \"created_at!\", updated_at AS \"updated_at!\"\n           FROM apps ORDER BY name, slug",
   "describe": {
     "columns": [
       {
@@ -24,88 +24,93 @@
         "type_info": "Text"
       },
       {
-        "name": "git_ref!",
+        "name": "repository_id",
         "ordinal": 4,
-        "type_info": "Text"
+        "type_info": "Integer"
       },
       {
-        "name": "root!",
+        "name": "git_ref!",
         "ordinal": 5,
         "type_info": "Text"
       },
       {
-        "name": "runtime!: RuntimeKind",
+        "name": "root!",
         "ordinal": 6,
         "type_info": "Text"
       },
       {
-        "name": "toolchain!: RuntimeKind",
+        "name": "runtime!: RuntimeKind",
         "ordinal": 7,
         "type_info": "Text"
       },
       {
-        "name": "runtime_version!",
+        "name": "toolchain!: RuntimeKind",
         "ordinal": 8,
         "type_info": "Text"
       },
       {
-        "name": "install_cmd",
+        "name": "runtime_version!",
         "ordinal": 9,
         "type_info": "Text"
       },
       {
-        "name": "build_cmd",
+        "name": "install_cmd",
         "ordinal": 10,
         "type_info": "Text"
       },
       {
-        "name": "migrate_cmd",
+        "name": "build_cmd",
         "ordinal": 11,
         "type_info": "Text"
       },
       {
-        "name": "startup_budget_secs!",
+        "name": "migrate_cmd",
         "ordinal": 12,
-        "type_info": "Integer"
+        "type_info": "Text"
       },
       {
-        "name": "cpu_percent!",
+        "name": "startup_budget_secs!",
         "ordinal": 13,
         "type_info": "Integer"
       },
       {
-        "name": "pause_for_migrations!: bool",
+        "name": "cpu_percent!",
         "ordinal": 14,
         "type_info": "Integer"
       },
       {
-        "name": "follow_repo_file!: bool",
+        "name": "pause_for_migrations!: bool",
         "ordinal": 15,
         "type_info": "Integer"
       },
       {
-        "name": "file_record",
+        "name": "follow_repo_file!: bool",
         "ordinal": 16,
-        "type_info": "Text"
+        "type_info": "Integer"
       },
       {
-        "name": "upload_limit!",
+        "name": "file_record",
         "ordinal": 17,
         "type_info": "Text"
       },
       {
-        "name": "current_release_id",
+        "name": "upload_limit!",
         "ordinal": 18,
         "type_info": "Text"
       },
       {
-        "name": "created_at!",
+        "name": "current_release_id",
         "ordinal": 19,
         "type_info": "Text"
       },
       {
-        "name": "updated_at!",
+        "name": "created_at!",
         "ordinal": 20,
+        "type_info": "Text"
+      },
+      {
+        "name": "updated_at!",
+        "ordinal": 21,
         "type_info": "Text"
       }
     ],
@@ -117,6 +122,7 @@
       false,
       false,
       false,
+      true,
       false,
       false,
       false,
@@ -136,5 +142,5 @@
       false
     ]
   },
-  "hash": "ab01517598d45d62b74f282281499bbed1a6a9898f1c4973031f6050c6fff4cc"
+  "hash": "f358f2ba009b267204b39de9c50ed42dc81c13c543d8bbafda671c8bd588a4e9"
 }

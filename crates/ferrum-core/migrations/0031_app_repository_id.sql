@@ -1,0 +1,1 @@
+ALTER TABLE apps ADD COLUMN repository_id INTEGER;

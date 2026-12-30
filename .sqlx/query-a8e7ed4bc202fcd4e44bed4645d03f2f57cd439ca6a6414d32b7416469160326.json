@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE apps SET repository = ?, repository_id = ?, updated_at = datetime('now')\n         WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "a8e7ed4bc202fcd4e44bed4645d03f2f57cd439ca6a6414d32b7416469160326"
+}

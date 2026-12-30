@@ -264,10 +264,15 @@ pub struct Delivery {
 }
 
 pub fn push_payload(repository: &str, git_ref: &str, commit_sha: &str) -> Vec<u8> {
+    let id = github_stub::repo_id(repository);
+    push_payload_from(id, repository, git_ref, commit_sha)
+}
+
+pub fn push_payload_from(id: i64, repository: &str, git_ref: &str, commit_sha: &str) -> Vec<u8> {
     serde_json::json!({
         "ref": git_ref,
         "after": commit_sha,
-        "repository": { "full_name": repository },
+        "repository": { "id": id, "full_name": repository },
     })
     .to_string()
     .into_bytes()

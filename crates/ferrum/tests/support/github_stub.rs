@@ -2,6 +2,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
@@ -29,6 +30,20 @@ pub const ORG_INSTALLATION_ID: i64 = 6767;
 pub const ORG_REPO: &str = "acme/site";
 pub const BUN_LATEST: &str = "1.2.3";
 const PER_PAGE: usize = 2;
+const FIRST_REPO_ID: i64 = 1000;
+
+static CREATED: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Mutex::default);
+
+/// The permanent id of the repository first created under this name.
+pub fn repo_id(full_name: &str) -> i64 {
+    let mut names = CREATED.lock().unwrap();
+    let at = names.iter().position(|n| n == full_name);
+    let at = at.unwrap_or_else(|| {
+        names.push(full_name.to_string());
+        names.len() - 1
+    });
+    FIRST_REPO_ID + at as i64
+}
 
 #[derive(Default)]
 struct Repos {
@@ -36,6 +51,8 @@ struct Repos {
     truncated: Vec<String>,
     fetched: Vec<String>,
     release: Option<Value>,
+    current_names: HashMap<i64, String>,
+    retaken: HashMap<String, i64>,
 }
 
 #[derive(Clone)]
@@ -72,6 +89,8 @@ impl StubGithub {
             .route("/repos/{owner}/{repo}/commits/{*git_ref}", get(commit))
             .route("/repos/{owner}/{repo}/releases/latest", get(latest_release))
             .route("/repos/{owner}/{repo}/tags", get(tags))
+            .route("/repos/{owner}/{repo}", get(repo_by_name))
+            .route("/repositories/{id}", get(repo_by_id))
             .with_state(counters.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -123,6 +142,21 @@ impl StubGithub {
 
     pub fn contents_fetched(&self) -> Vec<String> {
         self.counters.repos.lock().unwrap().fetched.clone()
+    }
+
+    /// The old name redirects until `retake` gives it to another repository.
+    pub fn rename(&self, from: &str, to: &str) {
+        let mut repos = self.counters.repos.lock().unwrap();
+        repos.current_names.insert(repo_id(from), to.to_string());
+    }
+
+    /// Creates another repository under a name a rename freed, and returns its id.
+    pub fn retake(&self, full_name: &str) -> i64 {
+        let id = repo_id(&format!("{full_name}#2"));
+        let mut repos = self.counters.repos.lock().unwrap();
+        repos.current_names.insert(id, full_name.to_string());
+        repos.retaken.insert(full_name.to_string(), id);
+        id
     }
 
     /// What `releases/latest` answers from now on, for every repository.
@@ -260,6 +294,37 @@ fn not_found() -> (StatusCode, Json<Value>) {
             json!({ "message": "Not Found", "documentation_url": "https://docs.github.com/rest" }),
         ),
     )
+}
+
+async fn repo_by_name(
+    State(c): State<Counters>,
+    Path((owner, repo)): Path<(String, String)>,
+) -> Response {
+    let full_name = format!("{owner}/{repo}");
+    let repos = c.repos.lock().unwrap();
+    let retaken = repos.retaken.get(&full_name).copied();
+    let id = retaken.unwrap_or_else(|| repo_id(&full_name));
+    match repos.current_names.get(&id) {
+        Some(now) if *now != full_name => (
+            StatusCode::MOVED_PERMANENTLY,
+            [("location", format!("/repositories/{id}"))],
+            Json(json!({ "message": "Moved Permanently" })),
+        )
+            .into_response(),
+        _ => Json(json!({ "id": id, "full_name": full_name })).into_response(),
+    }
+}
+
+async fn repo_by_id(State(c): State<Counters>, Path(id): Path<i64>) -> Response {
+    let now = c.repos.lock().unwrap().current_names.get(&id).cloned();
+    let created = |id: i64| {
+        let names = CREATED.lock().unwrap();
+        names.get((id - FIRST_REPO_ID) as usize).cloned()
+    };
+    match now.or_else(|| created(id)) {
+        Some(full_name) => Json(json!({ "id": id, "full_name": full_name })).into_response(),
+        None => not_found().into_response(),
+    }
 }
 
 async fn tree(

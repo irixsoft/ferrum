@@ -350,6 +350,15 @@ pub async fn serve(data_dir: &Path) -> anyhow::Result<()> {
             }
         });
     }
+    {
+        let state = state.clone();
+        let github = app_state.github.clone();
+        tokio::spawn(async move {
+            if let Err(e) = github.follow_all(&state).await {
+                tracing::warn!(error = %e, "following the apps' repositories");
+            }
+        });
+    }
     ferrum_core::certs::spawn_sweeper(
         state.clone(),
         app_state.platform.clone(),

@@ -1,3 +1,4 @@
+use super::repos::Repository;
 use crate::state::State;
 use anyhow::Context;
 use hmac::{Hmac, Mac};
@@ -14,7 +15,7 @@ const TAG_PREFIX: &str = "refs/tags/";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Push {
-        repository: String,
+        repository: Repository,
         git_ref: String,
         commit_sha: String,
         deleted: bool,
@@ -34,8 +35,15 @@ impl Event {
 
     pub fn repository(&self) -> &str {
         match self {
-            Event::Push { repository, .. } => repository,
+            Event::Push { repository, .. } => &repository.full_name,
             _ => "",
+        }
+    }
+
+    pub fn pushed_to(&self) -> Option<&Repository> {
+        match self {
+            Event::Push { repository, .. } => Some(repository),
+            _ => None,
         }
     }
 
@@ -89,11 +97,6 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, ()> {
 }
 
 #[derive(Deserialize)]
-struct Repository {
-    full_name: String,
-}
-
-#[derive(Deserialize)]
 struct PushPayload {
     repository: Repository,
     #[serde(rename = "ref")]
@@ -109,7 +112,7 @@ pub fn parse(event: &str, body: &[u8]) -> anyhow::Result<Event> {
             let p: PushPayload = serde_json::from_slice(body).context("reading a push delivery")?;
             let deleted = p.deleted || p.after.chars().all(|c| c == '0');
             Ok(Event::Push {
-                repository: p.repository.full_name,
+                repository: p.repository,
                 git_ref: p.git_ref,
                 commit_sha: p.after,
                 deleted,
@@ -209,12 +212,15 @@ mod tests {
     #[test]
     fn a_push_carries_the_ref_and_the_commit_and_says_whether_it_is_a_tag() {
         let body = br#"{"ref":"refs/heads/main","after":"abc123",
-                        "repository":{"full_name":"irixsoft/ledger"}}"#;
+                        "repository":{"id":7,"full_name":"irixsoft/ledger"}}"#;
         let branch = parse("push", body).unwrap();
         assert_eq!(
             branch,
             Event::Push {
-                repository: "irixsoft/ledger".into(),
+                repository: Repository {
+                    id: 7,
+                    full_name: "irixsoft/ledger".into(),
+                },
                 git_ref: "refs/heads/main".into(),
                 commit_sha: "abc123".into(),
                 deleted: false,
@@ -223,12 +229,12 @@ mod tests {
         assert_eq!(branch.pushed_tag(), None);
 
         let body = br#"{"ref":"refs/tags/v1.2.0","after":"abc123","deleted":false,
-                        "repository":{"full_name":"irixsoft/ledger"}}"#;
+                        "repository":{"id":7,"full_name":"irixsoft/ledger"}}"#;
         assert_eq!(parse("push", body).unwrap().pushed_tag(), Some("v1.2.0"));
 
         let body =
             br#"{"ref":"refs/tags/v1.2.0","after":"0000000000000000000000000000000000000000",
-                        "deleted":true,"repository":{"full_name":"irixsoft/ledger"}}"#;
+                        "deleted":true,"repository":{"id":7,"full_name":"irixsoft/ledger"}}"#;
         assert_eq!(parse("push", body).unwrap().pushed_tag(), None);
     }
 

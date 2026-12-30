@@ -237,6 +237,9 @@ async fn create(
             "The host could not be prepared: {e:#}"
         )));
     }
+    if let Err(e) = app.github.follow(&app.db, &created).await {
+        tracing::warn!(app = %created.slug, error = ?e, "following the app's repository");
+    }
     app.issue_certificates_later(created.clone());
     Ok((StatusCode::CREATED, Json(created)))
 }

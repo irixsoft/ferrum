@@ -9,6 +9,7 @@ pub mod unit;
 pub mod vhost;
 
 use crate::detect;
+use crate::github::repos::Repository;
 use crate::manifest::{self, DEFAULT_UPLOAD_LIMIT, FileKey, FileRecord, Manifest};
 use crate::runtime::{self, Commands, RuntimeKind};
 use crate::state::State;
@@ -85,6 +86,9 @@ pub struct App {
     pub slug: String,
     pub name: String,
     pub repository: String,
+    /// GitHub's permanent id for the repository; `None` until GitHub first answers for it.
+    #[serde(skip)]
+    pub repository_id: Option<i64>,
     /// The tag to deploy: the last one pushed, or the one picked at creation.
     pub git_ref: String,
     pub root: String,
@@ -111,6 +115,14 @@ pub struct App {
 }
 
 impl App {
+    /// The name decides only while the id is unknown.
+    pub fn builds(&self, repository: &Repository) -> bool {
+        match self.repository_id {
+            Some(id) => id == repository.id,
+            None => self.repository == repository.full_name,
+        }
+    }
+
     pub fn locked(&self, key: FileKey) -> bool {
         self.follow_repo_file && self.file_record.as_ref().is_some_and(|r| r.states(key))
     }
@@ -870,6 +882,25 @@ pub async fn set_git_ref(state: &State, id: &str, git_ref: &str) -> anyhow::Resu
     Ok(())
 }
 
+pub async fn set_repository(state: &State, app: &App, now: &Repository) -> anyhow::Result<()> {
+    if app.repository_id == Some(now.id) && app.repository == now.full_name {
+        return Ok(());
+    }
+    if app.repository != now.full_name {
+        tracing::info!(app = %app.slug, from = %app.repository, to = %now.full_name, "repository renamed");
+    }
+    sqlx::query!(
+        "UPDATE apps SET repository = ?, repository_id = ?, updated_at = datetime('now')
+         WHERE id = ?",
+        now.full_name,
+        now.id,
+        app.id
+    )
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn delete(state: &State, slug: &str) -> anyhow::Result<bool> {
     let done = sqlx::query!("DELETE FROM apps WHERE slug = ?", slug)
         .execute(&state.pool)
@@ -921,7 +952,7 @@ fn is_unique_violation(e: &sqlx::Error) -> bool {
 pub async fn list(state: &State) -> anyhow::Result<Vec<App>> {
     let rows = sqlx::query!(
         r#"SELECT id AS "id!", slug AS "slug!", name AS "name!", repository AS "repository!",
-                  git_ref AS "git_ref!", root AS "root!",
+                  repository_id, git_ref AS "git_ref!", root AS "root!",
                   runtime AS "runtime!: RuntimeKind", toolchain AS "toolchain!: RuntimeKind",
                   runtime_version AS "runtime_version!", install_cmd, build_cmd, migrate_cmd,
                   startup_budget_secs AS "startup_budget_secs!", cpu_percent AS "cpu_percent!",
@@ -950,6 +981,7 @@ pub async fn list(state: &State) -> anyhow::Result<Vec<App>> {
             slug: r.slug,
             name: r.name,
             repository: r.repository,
+            repository_id: r.repository_id,
             git_ref: r.git_ref,
             root: r.root,
             runtime: r.runtime,
@@ -986,11 +1018,11 @@ pub async fn by_id(state: &State, id: &str) -> anyhow::Result<Option<App>> {
     Ok(list(state).await?.into_iter().find(|a| a.id == id))
 }
 
-pub async fn by_repository(state: &State, repository: &str) -> anyhow::Result<Vec<App>> {
+pub async fn by_repository(state: &State, repository: &Repository) -> anyhow::Result<Vec<App>> {
     Ok(list(state)
         .await?
         .into_iter()
-        .filter(|a| a.repository == repository)
+        .filter(|a| a.builds(repository))
         .collect())
 }
 
@@ -1141,6 +1173,7 @@ pub(crate) mod tests {
             slug: slug.into(),
             name: slug.into(),
             repository: "irixsoft/ledger".into(),
+            repository_id: None,
             git_ref: "main".into(),
             root: String::new(),
             runtime: RuntimeKind::Node,

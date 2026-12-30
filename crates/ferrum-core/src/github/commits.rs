@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Head {
+    pub repository: String,
     pub git_ref: String,
     pub sha: String,
     pub message: String,
@@ -55,10 +56,9 @@ pub async fn commit(
             None::<&()>,
         )
         .await
-        .with_context(|| {
-            format!("GitHub has no branch, tag or commit {git_ref} in {repository}")
-        })?;
+        .with_context(|| not_found(git_ref, repository))?;
     Ok(Head {
+        repository: repository.to_string(),
         git_ref: git_ref.to_string(),
         sha: found.sha,
         message: found
@@ -76,12 +76,24 @@ pub async fn commit(
     })
 }
 
-/// What a deploy of the app would build right now: its tag, or an explicit ref once.
+fn not_found(git_ref: &str, repository: &str) -> String {
+    format!("GitHub has no branch, tag or commit {git_ref} in {repository}")
+}
+
+/// What a deploy of the app would build right now: its tag, or an explicit ref once, in its
+/// repository under whatever name that has now.
 pub async fn head_of(
     api: &Api,
     state: &State,
     app: &App,
     git_ref: Option<&str>,
 ) -> anyhow::Result<Head> {
-    commit(api, state, &app.repository, git_ref.unwrap_or(&app.git_ref)).await
+    let git_ref = git_ref.unwrap_or(&app.git_ref);
+    api.installed(state, super::owner_of(&app.repository))
+        .await?;
+    let repository = api
+        .follow(state, app)
+        .await
+        .with_context(|| not_found(git_ref, &app.repository))?;
+    commit(api, state, &repository.full_name, git_ref).await
 }
