@@ -315,13 +315,21 @@ async fn repo_by_name(
     }
 }
 
-async fn repo_by_id(State(c): State<Counters>, Path(id): Path<i64>) -> Response {
+/// What `acme` owns is private to its own App.
+async fn repo_by_id(
+    State(c): State<Counters>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
     let now = c.repos.lock().unwrap().current_names.get(&id).cloned();
     let created = |id: i64| {
         let names = CREATED.lock().unwrap();
         names.get((id - FIRST_REPO_ID) as usize).cloned()
     };
     match now.or_else(|| created(id)) {
+        Some(full_name) if full_name.starts_with("acme/") && !org_token(&headers) => {
+            not_found().into_response()
+        }
         Some(full_name) => Json(json!({ "id": id, "full_name": full_name })).into_response(),
         None => not_found().into_response(),
     }

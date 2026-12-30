@@ -310,6 +310,39 @@ async fn a_new_repository_under_the_old_name_never_reaches_the_renamed_ones_app(
 }
 
 #[tokio::test]
+async fn a_manual_deploy_still_works_after_the_github_account_itself_is_renamed() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    h.create_app_from(&static_app_json("ledger"), &cookie).await;
+    github.rename("irixsoft/ledger", "irixsoft-hq/ledger");
+    h.github_api.follow_all(&h.db).await.unwrap();
+
+    let manual = h
+        .post_with_cookie("/api/apps/ledger/deploys", r#"{"ref":"v1.4.0"}"#, &cookie)
+        .await;
+    assert_eq!(manual.status, StatusCode::ACCEPTED, "{}", manual.json);
+    let deploy = manual.json["id"].as_str().unwrap();
+    assert_eq!(h.wait_for_deploy(deploy, &cookie).await["outcome"], "Live");
+}
+
+#[tokio::test]
+async fn a_private_repository_moved_to_another_connected_account_still_deploys() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    h.connect_org_github().await;
+    h.create_app_from(&static_app_json("ledger"), &cookie).await;
+    github.rename("irixsoft/ledger", "acme/ledger");
+
+    let manual = h
+        .post_with_cookie("/api/apps/ledger/deploys", r#"{"ref":"v1.4.0"}"#, &cookie)
+        .await;
+    assert_eq!(manual.status, StatusCode::ACCEPTED, "{}", manual.json);
+    let deploy = manual.json["id"].as_str().unwrap();
+    assert_eq!(h.wait_for_deploy(deploy, &cookie).await["outcome"], "Live");
+    let clone = "git_clone https://github.com/acme/ledger.git v1.4.0 ";
+    let calls = h.platform.calls();
+    assert!(calls.iter().any(|c| c.starts_with(clone)), "{calls:#?}");
+}
+
+#[tokio::test]
 async fn an_app_from_before_ids_were_kept_gets_its_id_and_current_name_at_start() {
     let (h, _cookie, github) = signed_in_and_connected().await;
     let new = serde_json::from_str(&static_app_json("ledger")).unwrap();

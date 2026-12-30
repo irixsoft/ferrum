@@ -89,11 +89,11 @@ pub async fn head_of(
     git_ref: Option<&str>,
 ) -> anyhow::Result<Head> {
     let git_ref = git_ref.unwrap_or(&app.git_ref);
-    api.installed(state, super::owner_of(&app.repository))
-        .await?;
-    let repository = api
-        .follow(state, app)
-        .await
-        .with_context(|| not_found(git_ref, &app.repository))?;
+    let repository = api.follow(state, app).await.map_err(|e| {
+        if super::token::user_fixable(&e.to_string()) {
+            return e;
+        }
+        e.context(not_found(git_ref, &app.repository))
+    })?;
     commit(api, state, &repository.full_name, git_ref).await
 }
