@@ -163,7 +163,7 @@ pub(crate) async fn queue_rollback(
 
 fn github_error(e: anyhow::Error) -> ApiError {
     let message = e.to_string();
-    if message == github::token::NOT_CONNECTED || message == github::token::NOT_INSTALLED {
+    if github::token::user_fixable(&message) {
         return ApiError::unavailable(message);
     }
     if message.starts_with("GitHub has no branch") || message.ends_with("no published release yet")

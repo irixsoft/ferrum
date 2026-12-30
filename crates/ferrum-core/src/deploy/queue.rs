@@ -132,7 +132,11 @@ impl Deployer {
     /// left for the clone to resolve: an annotated tag's `after` is the tag object, not a commit.
     pub async fn react(&self, state: &State, event: &Event) -> anyhow::Result<Vec<Deploy>> {
         let mut queued = Vec::new();
-        for app in apps::by_repository(state, event.repository()).await? {
+        let Some(repository) = event.pushed_to() else {
+            return Ok(queued);
+        };
+        for app in apps::by_repository(state, repository).await? {
+            apps::set_repository(state, &app, repository).await?;
             let Some(tag) = matches(&app, event) else {
                 continue;
             };
@@ -147,9 +151,10 @@ impl Deployer {
 }
 
 pub fn matches<'e>(app: &App, event: &'e Event) -> Option<&'e str> {
-    (event.repository() == app.repository)
-        .then(|| event.pushed_tag())
-        .flatten()
+    event
+        .pushed_to()
+        .filter(|repository| app.builds(repository))
+        .and_then(|_| event.pushed_tag())
         .filter(|tag| apps::valid_git_ref(tag))
 }
 
@@ -160,6 +165,7 @@ mod tests {
     use crate::deploy::Outcome;
     use crate::deploy::tests::commit;
     use crate::github::Api;
+    use crate::github::repos::Repository;
     use crate::runtime::toolchain::Store;
     use ferrum_platform::FakePlatform;
     use std::sync::Arc;
@@ -169,7 +175,10 @@ mod tests {
     fn only_a_tag_pushed_to_the_apps_repository_matches() {
         let ledger = app("ledger");
         let push = |repository: &str, git_ref: &str, deleted: bool| Event::Push {
-            repository: repository.into(),
+            repository: Repository {
+                id: 7,
+                full_name: repository.into(),
+            },
             git_ref: git_ref.into(),
             commit_sha: "a".into(),
             deleted,
@@ -344,7 +353,10 @@ mod tests {
         let app = apps::create(&state, new).await.unwrap();
         let deployer = Deployer::start(ctx(&state, &platform).await);
         let push = |git_ref: &str| Event::Push {
-            repository: "irixsoft/ledger".into(),
+            repository: Repository {
+                id: 7,
+                full_name: "irixsoft/ledger".into(),
+            },
             git_ref: git_ref.into(),
             commit_sha: "a".into(),
             deleted: false,

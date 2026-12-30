@@ -1,13 +1,14 @@
 mod support;
 
 use axum::http::StatusCode;
+use ferrum_core::apps;
 use ferrum_core::github::webhook;
 use ferrum_core::runtime::RuntimeKind;
 use ferrum_platform::Exit;
 use serde_json::{Value, json};
-use support::github_stub::{HEAD_MESSAGE, HEAD_SHA};
+use support::github_stub::{HEAD_MESSAGE, HEAD_SHA, repo_id};
 use support::{
-    Harness, StubHealth, WEBHOOK_SECRET, new_app_json, push_payload, signed_in,
+    Harness, StubHealth, WEBHOOK_SECRET, new_app_json, push_payload, push_payload_from, signed_in,
     signed_in_and_connected, static_app_json,
 };
 
@@ -259,6 +260,101 @@ async fn a_pushed_tag_deploys_and_a_branch_push_or_a_deleted_tag_does_not() {
         1,
         "neither the branch, the deleted tag nor the redelivery deploys"
     );
+}
+
+#[tokio::test]
+async fn a_tag_pushed_after_a_rename_deploys_and_the_app_takes_the_new_name() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    h.create_app_from(&static_app_json("ledger"), &cookie).await;
+    github.rename("irixsoft/ledger", "irixsoft/ledger-old");
+
+    let id = repo_id("irixsoft/ledger");
+    let body = push_payload_from(id, "irixsoft/ledger-old", "refs/tags/v2.0.0", "a3f9");
+    let sig = webhook::sign(WEBHOOK_SECRET, &body);
+    h.webhook("push", "d-1", &sig, &body).await;
+
+    let deploys = h.get_with_cookie("/api/apps/ledger/deploys", &cookie).await;
+    assert_eq!(deploys.json[0]["git_ref"], "v2.0.0", "{}", deploys.json);
+    let deploy = deploys.json[0]["id"].as_str().unwrap();
+    assert_eq!(h.wait_for_deploy(deploy, &cookie).await["outcome"], "Live");
+    assert_eq!(
+        h.get_with_cookie("/api/apps/ledger", &cookie).await.json["repository"],
+        "irixsoft/ledger-old"
+    );
+}
+
+#[tokio::test]
+async fn a_new_repository_under_the_old_name_never_reaches_the_renamed_ones_app() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    h.create_app_from(&static_app_json("ledger"), &cookie).await;
+    github.rename("irixsoft/ledger", "irixsoft/ledger-old");
+    let retaken = github.retake("irixsoft/ledger");
+    h.create_app_from(&static_app_json("fresh"), &cookie).await;
+
+    let body = push_payload_from(retaken, "irixsoft/ledger", "refs/tags/v2.0.0", "a3f9");
+    let sig = webhook::sign(WEBHOOK_SECRET, &body);
+    h.webhook("push", "d-1", &sig, &body).await;
+    let fresh = h.get_with_cookie("/api/apps/fresh/deploys", &cookie).await;
+    assert_eq!(fresh.json[0]["git_ref"], "v2.0.0", "{}", fresh.json);
+    let old = h.get_with_cookie("/api/apps/ledger/deploys", &cookie).await;
+    assert_eq!(old.json, json!([]), "the renamed one's app deploys nothing");
+
+    let manual = h
+        .post_with_cookie("/api/apps/ledger/deploys", r#"{"ref":"v1.4.0"}"#, &cookie)
+        .await;
+    let deploy = manual.json["id"].as_str().unwrap();
+    assert_eq!(h.wait_for_deploy(deploy, &cookie).await["outcome"], "Live");
+    let clone = "git_clone https://github.com/irixsoft/ledger-old.git v1.4.0 ";
+    let calls = h.platform.calls();
+    assert!(calls.iter().any(|c| c.starts_with(clone)), "{calls:#?}");
+}
+
+#[tokio::test]
+async fn a_manual_deploy_still_works_after_the_github_account_itself_is_renamed() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    h.create_app_from(&static_app_json("ledger"), &cookie).await;
+    github.rename("irixsoft/ledger", "irixsoft-hq/ledger");
+    h.github_api.follow_all(&h.db).await.unwrap();
+
+    let manual = h
+        .post_with_cookie("/api/apps/ledger/deploys", r#"{"ref":"v1.4.0"}"#, &cookie)
+        .await;
+    assert_eq!(manual.status, StatusCode::ACCEPTED, "{}", manual.json);
+    let deploy = manual.json["id"].as_str().unwrap();
+    assert_eq!(h.wait_for_deploy(deploy, &cookie).await["outcome"], "Live");
+}
+
+#[tokio::test]
+async fn a_private_repository_moved_to_another_connected_account_still_deploys() {
+    let (h, cookie, github) = signed_in_and_connected().await;
+    h.connect_org_github().await;
+    h.create_app_from(&static_app_json("ledger"), &cookie).await;
+    github.rename("irixsoft/ledger", "acme/ledger");
+
+    let manual = h
+        .post_with_cookie("/api/apps/ledger/deploys", r#"{"ref":"v1.4.0"}"#, &cookie)
+        .await;
+    assert_eq!(manual.status, StatusCode::ACCEPTED, "{}", manual.json);
+    let deploy = manual.json["id"].as_str().unwrap();
+    assert_eq!(h.wait_for_deploy(deploy, &cookie).await["outcome"], "Live");
+    let clone = "git_clone https://github.com/acme/ledger.git v1.4.0 ";
+    let calls = h.platform.calls();
+    assert!(calls.iter().any(|c| c.starts_with(clone)), "{calls:#?}");
+}
+
+#[tokio::test]
+async fn an_app_from_before_ids_were_kept_gets_its_id_and_current_name_at_start() {
+    let (h, _cookie, github) = signed_in_and_connected().await;
+    let new = serde_json::from_str(&static_app_json("ledger")).unwrap();
+    let app = apps::create(&h.db, new).await.unwrap();
+    assert_eq!(app.repository_id, None);
+    github.rename("irixsoft/ledger", "irixsoft/ledger-old");
+
+    h.github_api.follow_all(&h.db).await.unwrap();
+
+    let app = apps::by_slug(&h.db, "ledger").await.unwrap().unwrap();
+    assert_eq!(app.repository, "irixsoft/ledger-old");
+    assert_eq!(app.repository_id, Some(repo_id("irixsoft/ledger")));
 }
 
 #[tokio::test]

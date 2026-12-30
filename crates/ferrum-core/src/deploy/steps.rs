@@ -649,6 +649,7 @@ impl Job {
                 Some(&self.deploy.git_ref),
             )
             .await?;
+            self.app.repository = head.repository;
             let commit = Commit {
                 sha: Some(head.sha),
                 message: Some(head.message),
